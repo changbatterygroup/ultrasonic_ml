@@ -11,7 +11,8 @@ from tqdm import tqdm
 import math
 import numpy as np  
 from scipy.signal import butter, sosfiltfilt, hilbert, find_peaks, correlate, correlation_lags
-from scipy.interpolate import CubicSpline
+from scipy.interpolate import CubicSpline    
+from scipy.ndimage import maximum_filter
 
 import matplotlib.pyplot as plt
 
@@ -21,13 +22,13 @@ from .sqlite_datasets import AcousticSQlite
 import pywt
 
 # TODO: add method or attribute for tracking indices when filling raw data or tracking sqlite file length
-# TODO: AcousticDatabase class. Base class. This does not have full functionality
+# AcousticDatabase class. Base class. This does not have full functionality
 class AcousticDatabase:
     '''Base class for acoustic scan databases, providing common functionality for handling HDF5 and SQLite data.
     analytical frequency domain study https://www.sciencedirect.com/science/article/pii/S2352152X22006016
     '''
     
-    def __init__(self, parent_folder: str, h5_name: str, sqlite_path: str | None = None):
+    def __init__(self, parent_folder: str, h5_name: str, sqlite_path: str):
         '''Initialize the AcousticDatabase.
         
         Parameters
@@ -41,7 +42,7 @@ class AcousticDatabase:
         '''
         self.parent_folder = parent_folder
         self.h5_name = f'{self.parent_folder}/{h5_name}'
-        self.sqlite_database = AcousticSQlite(sqlite_path) if sqlite_path else None
+        self.sqlite_database = AcousticSQlite(sqlite_path) # TODO: add error check
         self.shape = None
         self.len = None
         self.parameters = {}
@@ -107,7 +108,11 @@ class AcousticDatabase:
             if hasattr(obj, 'id') and hasattr(obj.id, 'get_storage_size'):
                 size_kb = obj.id.get_storage_size() / (1024 * 1024)  # Convert bytes to MB
                 print(f"{tab}|--{obj} [{size_kb:.2f} MB]")
+                for k,v in obj.attrs.items(): 
+                    try: print(f"{tab}|  |--'{k}': {v}  <{v.dtype}, shape={v.shape}>")
+                    except: print(f"{tab}|  |--'{k}': {v} ")
             else:
+                print(f"{tab}|")
                 print(f"{tab}|--{obj}")
             if isinstance(obj, h5py.Group):
                 self._print_schema(obj, tab + '|  ')
@@ -116,7 +121,8 @@ class AcousticDatabase:
         '''Print the schema of the HDF5 file.'''
         with self.open_h5() as h5:
             print(f"{h5}")
-            self._print_schema(h5)
+            with np.printoptions(precision=2, threshold=10, edgeitems=1):
+                self._print_schema(h5)
     
     def print_sqlite_schema(self): 
         '''Print the schema of the SQLite database.'''
@@ -409,11 +415,7 @@ class AcousticDatabase:
             for idx, data in tqdm(idx_data, desc="Filling raw data and hilbert", total=math.prod(self.shape[:-1])):
                 waveform_dset[idx] = data
                 hilbert_dset[idx] = self._hilbert(data)
-    
-    def write_preprocessed_data(self, **kwargs):
-        """Hook to write preprocessed data to the HDF5 file. Calls setup and fill functions with specific indexer. This method should be implemented in the child class."""
-        raise NotImplementedError # specific to the child class
-
+   
     # -------------------------------------------------------------------------
     # Preprocessing
     # -------------------------------------------------------------------------
@@ -1040,6 +1042,34 @@ class AcousticDatabase:
         if answer == 'y': return scales, freqs_of_interest
         print("Parameters rejected, exiting.")
         sys.exit(0)
+
+    def find_scalogram_peaks(self, scalogram, min_distance=(5, 20), threshold_rel=0.2):
+        """Find local maxima in a 2D scalogram (scales x time).
+
+        Parameters
+        ----------
+        scalogram : np.ndarray
+            Two-dimensional array of wavelet magnitudes, such as
+            ``np.abs(cwt_matrix)``.
+        min_distance : tuple of int, default=(5, 20)
+            Neighborhood size as ``(scale_window, time_window)``.
+        threshold_rel : float, default=0.2
+            Minimum peak height as a fraction of the maximum value, from 0 to 1.
+
+        Returns
+        -------
+        tuple of np.ndarray
+            Scale indices and time indices of the detected peaks.
+        """
+        local_max = (scalogram == maximum_filter(scalogram, size=min_distance))  # 1. Apply a 2D maximum filter over the neighborhood window
+      
+        threshold = threshold_rel * np.max(scalogram)  # 2. Filter out low-amplitude background noise
+        detected_peaks = local_max & (scalogram > threshold)
+        
+        # 3. Extract (scale_index, time_index) coordinates
+        scale_indices, time_indices = np.where(detected_peaks)
+        
+        return scale_indices, time_indices
     
     def setup_cwt_data(self, from_group='preprocessed_data', wavelet_name='cmor0.5-1.0', n_scales=100, **kwargs):
         '''
@@ -1157,24 +1187,81 @@ class AcousticDatabase:
             ax.set(xlabel='Time (ns)', ylabel='Voltage (mV)', title=f'Mother Waveform, {mother_frequency} MHz');
         fig.show()
 
-    def view_continuous_wavelet(self, idx, from_group='preprocessed_data', from_dset='cwt'): # TODO: check
-        fig, ax = plt.subplots(len(self.waveform_labels), figsize=(4,3))
+    def view_wavelet(self, idx, center_freq=2.25, from_group='preprocessed_data', from_dset='cwt'):
+        """
+        center_freq : float or None
+            Target center frequency of the wavelet in MHz (time axis is in us).
+            If None, the wavelet is drawn at scale 1 (one sample per unit of x),
+            i.e. the unscaled mother wavelet.
+        """
+        fig, ax = plt.subplots(figsize=(4, 3))
+        ax2 = ax.twinx()
         with self.open_h5() as h5:
-            dset = h5[from_group][from_dset][:,*idx]
-            wavelet = pywt.ContinuousWavelet(dset['attrs']['wavelet'])
-            psi, x = wavelet.wavefun(precision=10)   # precision sets sample count (2**precision points)
+            orig = h5[from_group]['waveforms']
+            time_array = orig.attrs['time_array'] / 1e3   # ns -> us
+            dt = time_array[1] - time_array[0]            # us per sample
+            dset = h5[from_group][from_dset]
+            wavelet = pywt.ContinuousWavelet(dset.attrs['wavelet_name'])
+            psi, x = wavelet.wavefun()   # precision sets sample count (2**precision points)
 
-            fig, ax = plt.subplots( figsize=(8, 6))
-            for i, dat in dset:
-                ax.imshow(dat)
-                ax.imshow()
-                ax.axvline(wavelet.center_frequency, color='r', ls=':', label='center freq')
-                ax.set_xlabel('frequency (cycles per wavelet unit)')
-                ax.set_xlim(-3, 3)
-                ax.legend()
+            # scale such that the wavelet's central frequency equals center_freq
+            if center_freq is None: scale = 1.0
+            else: scale = pywt.central_frequency(wavelet) / (center_freq * dt)
 
+            # x is in units of samples at scale 1; stretch by scale and convert to us
+            psi_time = x * scale * dt
+            psi_time = psi_time + (time_array[0] - psi_time[0])   # align start with waveform
+
+            # show ~4x the wavelet's duration of the original waveform
+            t_max = time_array[0] + 2 * (psi_time[-1] - psi_time[0])
+            n = max(int(np.searchsorted(time_array, t_max)), 2)
+
+            l1, = ax2.plot(psi_time, np.real(psi), color='C1', lw=1, label='Re(psi)')
+            l2, = ax2.plot(psi_time, np.imag(psi), color='C2', lw=1, label='Im(psi)')
+            l3, = ax.plot(time_array[:n], orig[*idx, :n], color='C0', lw=1, label='orig')
+        ax.set_xlabel('time (us)')
+        ax2.set_ylabel('wavelet (a.u.)')
+        ax.set_ylabel('orig waveform (mV)')
+        title = 'unscaled wavelet' if center_freq is None else f'wavelet @ {center_freq:g} MHz'
+        ax.set_title(title, fontsize=9)
+        lines = [l1, l2, l3]
+        ax.legend(lines, [l.get_label() for l in lines])
         plt.tight_layout()
         plt.show()
+
+    def view_cwt_scalogram(self, idx, from_group='preprocessed_data', from_dset='cwt', annotate=True):
+        """Plot a CWT scalogram for the specified dataset index.
+
+        Parameters
+        ----------
+        idx : tuple
+            The index of the CWT data to retrieve.
+        from_group : str, optional
+            The HDF5 group containing the waveforms and CWT data.
+        from_dset : str, optional
+            The name of the CWT dataset.
+        """
+        fig, ax = plt.subplots(figsize=(8, 4))
+        with self.open_h5() as h5:
+            time_array = h5[from_group]['waveforms'].attrs['time_array'] / 1e3   # ns -> us
+            dset = h5[from_group][from_dset]
+            freqs = dset.attrs['freqs_of_interest']/1e6 # Hz->MHz
+            c_freq = self.parameters['transducerFrequency']['value']
+            mag = np.abs(dset[*idx])
+
+            pcm = ax.pcolormesh(time_array/1e3, freqs, mag, cmap="viridis")
+            fig.colorbar(pcm, ax=ax, label="Magnitude")
+            ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.2))
+            ax.set_xlabel("Time (us)")
+            ax.set_yscale("log")
+            ax.set_ylabel("Frequency (ΜHz)")
+            ax.set_title("Continuous Wavelet Transform Magnitude")
+            if annotate:
+                # scale_indices, time_indices = find_scalogram_peaks()
+                ax.axhline(c_freq, color="red", linestyle="--", linewidth=1.5, label="Transducer frequency")
+            fig.tight_layout()
+            
+            
 
 # Naming convention:  Acoustic<ExperimentType>Database 
 # -- Specific to the type of experiment and how the data is collected. They define how to index the data and how to convert from SQLite to HDF5.

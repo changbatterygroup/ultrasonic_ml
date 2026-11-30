@@ -9,4 +9,4 @@ panel
 holoviews
 bokeh
 moviepy
-
+PyWavelets
