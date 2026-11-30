@@ -367,7 +367,8 @@ class AcousticDatabase:
         with self.open_h5() as h5: 
             if not idxs:
                 for k, v, s in tqdm(zip(keys, values, shapes)):
-                    h5['indexed_parameters'][k][...] = np.array(v).reshape(s)
+                    # values arrive in collection_index order (first axis fastest, e.g. c = x + z*nx), so fill Fortran-order
+                    h5['indexed_parameters'][k][...] = np.array(v).reshape(s, order='F')
             else: # TODO: fix in future for more than 1D indexing. This is a temporary fix for 1D indexing.
                 for i, idx in enumerate(idxs):
                     h5['indexed_parameters'][k][idx] = v[i]
