@@ -775,9 +775,8 @@ class AcousticDatabase:
             '''
             return correlate(waveform, mother_waveform, mode=mode)
             
-    def _setup_mother_waveform(self, mother_db_path, thresh=0.1, **kwargs):
+    def _setup_mother_waveform(self, mother_db_path, thresh=0.1, butterworth_filter=True, **kwargs):
         """Set up the mother waveform for cross-correlation.
-        TODO: for future, if you want multiple input references
         
         Parameters:
         -----------
@@ -796,8 +795,14 @@ class AcousticDatabase:
         mother_db = AcousticSQlite(mother_db_path)
         mother_waveform = mother_db.fetch_waveform(waveform=mother_db.waveform_columns[0], row=0)
         mother_time_array = mother_db.fetch_time(row=0)
+        
+        if butterworth_filter:
+            f_s = mother_db.parameters['f_s']
+            sos = butter(3, [f_s/250, f_s/5], btype="bandpass", fs=f_s, output="sos")
+            mother_waveform = sosfiltfilt(sos, mother_waveform)
+            
         hilbert_ = np.abs(hilbert(mother_waveform))
-        indices = np.where(np.abs(hilbert_) > hilbert_.max()*thresh)[0]
+        indices = np.where(hilbert_ > hilbert_.max()*thresh)[0]
         max_ind = np.argmax(hilbert_)
         crop = (2*indices[0]-max_ind, 2*indices[-1]-max_ind)
         
@@ -821,11 +826,12 @@ class AcousticDatabase:
         (np.ndarray, np.ndarray)
             The interpolated mother waveform and its corresponding time array.
         '''
-        time_array = self.parameters['time_array']
         t_diff = mother_time_array[0]-time_array[0] # so interpolated and true data start at the same time. TODO: phase effect?
-        interp_func = CubicSpline(mother_time_array-t_diff, mother_waveform)  
-        new_waveform = interp_func(time_array[:len(mother_waveform)])      
-        return new_waveform/np.max(np.abs(new_waveform)), time_array[:len(mother_waveform)]
+        mother_time_array-=t_diff
+        interp_func = CubicSpline(mother_time_array, mother_waveform)  
+        new_time_array = np.arange(mother_time_array[0], mother_time_array[-1], time_array[1]-time_array[0])
+        new_waveform = interp_func(new_time_array)      
+        return new_waveform/np.max(np.abs(new_waveform)), new_time_array
             
     def setup_xcorrelation_data(self, mother_db_path, from_group='preprocessed_data', mode='same', thresh=0.1, **kwargs):
         '''
