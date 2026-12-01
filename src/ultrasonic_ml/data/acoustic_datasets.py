@@ -21,6 +21,7 @@ from .sqlite_datasets import AcousticSQlite
 
 import pywt
 
+
 # TODO: add method or attribute for tracking indices when filling raw data or tracking sqlite file length
 # AcousticDatabase class. Base class. This does not have full functionality
 class AcousticDatabase:
@@ -28,7 +29,7 @@ class AcousticDatabase:
     analytical frequency domain study https://www.sciencedirect.com/science/article/pii/S2352152X22006016
     '''
     
-    def __init__(self, parent_folder: str, h5_name: str, sqlite_path: str):
+    def __init__(self, parent_folder: str, h5_name: str, sqlite_path: str | None = None):
         '''Initialize the AcousticDatabase.
         
         Parameters
@@ -42,7 +43,8 @@ class AcousticDatabase:
         '''
         self.parent_folder = parent_folder
         self.h5_name = f'{self.parent_folder}/{h5_name}'
-        self.sqlite_database = AcousticSQlite(sqlite_path) # TODO: add error check
+        try: self.sqlite_database = AcousticSQlite(sqlite_path) # TODO: add error check
+        except Exception as e: print(f"Error occurred while initializing SQLite database: {e}")
         self.shape = None
         self.len = None
         self.parameters = {}
@@ -1261,9 +1263,25 @@ class AcousticDatabase:
                 # scale_indices, time_indices = find_scalogram_peaks()
                 ax.axhline(c_freq, color="red", linestyle="--", linewidth=1.5, label="Transducer frequency")
             fig.tight_layout()
-            
-            
 
+        
+class AcousticDatabaseMultiScan(AcousticDatabase):
+    """Acoustics database subclass for 2D scan experiments (collection_index <-> X,Z coordinates).
+    """
+    def __init__(self, parent_folder: str, h5_name: str, sqlite_paths: list[str],):
+        '''
+        Parameters
+        ----------
+        sqlite_paths : list
+            A list of SQLite database file paths.
+        '''
+        super().__init__(parent_folder=parent_folder, h5_name=h5_name, sqlite_path=sqlite_paths[0])
+
+
+
+########################################################      
+# Child Classes for other experiment types 
+########################################################      
 # Naming convention:  Acoustic<ExperimentType>Database 
 # -- Specific to the type of experiment and how the data is collected. They define how to index the data and how to convert from SQLite to HDF5.
 # -- Have full functionality and can be used to store analysis results in the HDF5 file.
@@ -1757,88 +1775,194 @@ class AcousticScanDatabase(AcousticDatabase):
         fig.show()
  
       
-# # TODO
-# class AcousticsSweepDatabase(AcousticDatabase):
-#     """Acoustics database subclass for sweep experiments (collection_index <-> single swept parameter)."""
+class AcousticsSweepDatabase(AcousticDatabaseMultiScan):
+    """Acoustics database subclass for sweep experiments (collection_index <-> single swept parameter)."""
 
-#     # -------------------------------------------------------------------------
-#     # collection indexing
-#     # -------------------------------------------------------------------------
+    # -------------------------------------------------------------------------
+    # collection indexing
+    # -------------------------------------------------------------------------
 
-#     def create_collection_index_mapping(self) -> None:
-#         """Map collection_index to the swept parameter's values.
-#         """
-#         if self.parameters.get("experiment") != "sweep":
-#             raise ValueError("Parameters do not describe a sweep experiment")
+    def create_collection_index_mapping(self) -> None:
+        """Map collection_index to the swept parameter's values.
+        """
+        if self.parameters.get("experiment") != "sweep":
+            raise ValueError("Parameters do not describe a sweep experiment")
 
-#         sweep_params = ast.literal_eval(self.parameters["sweepParams"])
-#         idx = 0
-#         for key, vals in sweep_params.items():
-#             mapping = {}
-#             self._add_column(key, self.acoustics_table, type=self.types_dict.get(type(vals[0]).__name__, "REAL"))
-#             for val in vals:
-#                 mapping[idx] = val
-#                 idx += 1
-#             self.store_acoustics_value(collection_index=list(mapping.keys()), column=key, value=list(mapping.values()))
+        sweep_params = ast.literal_eval(self.parameters["sweepParams"])
+        idx = 0
+        for key, vals in sweep_params.items():
+            mapping = {}
+            self._add_column(key, self.acoustics_table, type=self.types_dict.get(type(vals[0]).__name__, "REAL"))
+            for val in vals:
+                mapping[idx] = val
+                idx += 1
+            self.store_acoustics_value(collection_index=list(mapping.keys()), column=key, value=list(mapping.values()))
 
-#     def get_sweep_column(self) -> str:
-#         """Get the name of the swept parameter column.
+    def get_sweep_column(self) -> str:
+        """Get the name of the swept parameter column.
 
-#         Returns
-#         -------
-#         str
-#             The name of the swept parameter.
-#         """
-#         sweep_params = ast.literal_eval(self.parameters["sweepParams"])
-#         return next(iter(sweep_params))
+        Returns
+        -------
+        str
+            The name of the swept parameter.
+        """
+        sweep_params = ast.literal_eval(self.parameters["sweepParams"])
+        return next(iter(sweep_params))
 
-#     def get_sweep_values(self) -> list[Any]:
-#         """Get the swept parameter's values, ordered by collection_index.
+    def get_sweep_values(self) -> list[Any]:
+        """Get the swept parameter's values, ordered by collection_index.
 
-#         Returns
-#         -------
-#         list[Any]
-#             The swept parameter values.
-#         """
-#         column = self.get_sweep_column()
-#         query = f"SELECT {self._quote(column)} FROM {self._quote(self.acoustics_table)} ORDER BY collection_index"
-#         return [r[0] for r in self.connection.execute(query)]
+        Returns
+        -------
+        list[Any]
+            The swept parameter values.
+        """
+        column = self.get_sweep_column()
+        query = f"SELECT {self._quote(column)} FROM {self._quote(self.acoustics_table)} ORDER BY collection_index"
+        return [r[0] for r in self.connection.execute(query)]
 
-#     def fetch_collection_index_by_value(self, value: Any) -> int:
-#         """Fetch the collection_index matching a swept parameter value.
+    def fetch_collection_index_by_value(self, value: Any) -> int:
+        """Fetch the collection_index matching a swept parameter value.
 
-#         Parameters
-#         ----------
-#         value : Any
-#             The swept parameter value to look up.
+        Parameters
+        ----------
+        value : Any
+            The swept parameter value to look up.
 
-#         Returns
-#         -------
-#         int
-#             The matching collection_index.
-#         """
-#         column = self.get_sweep_column()
-#         query = f"SELECT collection_index FROM {self._quote(self.acoustics_table)} WHERE {self._quote(column)}=?"
-#         row = self.connection.execute(query, (value,)).fetchone()
-#         if row is None:
-#             raise ValueError(f"No collection_index found for {column}={value}")
-#         return int(row[0])
+        Returns
+        -------
+        int
+            The matching collection_index.
+        """
+        column = self.get_sweep_column()
+        query = f"SELECT collection_index FROM {self._quote(self.acoustics_table)} WHERE {self._quote(column)}=?"
+        row = self.connection.execute(query, (value,)).fetchone()
+        if row is None:
+            raise ValueError(f"No collection_index found for {column}={value}")
+        return int(row[0])
 
 
-# # TODO: build out and integrate with visualization classes    
-# class AcousticScanFrequencyDomainDatabase(AcousticDatabase):
-#     """A class for handling frequency domain data in an acoustics database."""
-     
-# class AcousticDatabaseCWT(AcousticDatabaseFrequencyDomain):
-#     """A class for handling continuous wavelet transform data in an acoustics database.
 
-#     This class extends the AcousticsDatabaseFrequencyDomain class to provide additional functionality
-#     for working with continuous wavelet transform data.
-#     """
 
-# class AcousticDatabaseTMM(AcousticDatabaseFrequencyDomain):
-#     """A class for handling time-frequency map data in an acoustics database.
+'''Example output of print_sqlite_schema
+├── parameters
+│   ├── gui
+│   ├── experiment
+│   ├── axis
+│   ├── distance
+│   ├── transducerFrequency
+│   ├── collectionMode
+│   ├── pulserType
+│   ├── measureTime
+│   ├── measureDelay
+│   ├── voltageRange
+│   ├── autoRange
+│   ├── autoRangeEcho
+│   ├── waves
+│   ├── samples
+│   ├── halfCycles
+│   ├── multiplexer
+│   ├── collectionDirection
+│   ├── voltageOffsetForward
+│   ├── voltageOffsetReverse
+│   ├── gainForward
+│   ├── gainReverse
+│   ├── picoModule
+│   ├── pulseModule
+│   ├── rfSwitch
+│   ├── t0PulseSwitch
+│   ├── t0ReceiveSwitch
+│   ├── t1PulseSwitch
+│   ├── t1ReceiveSwitch
+│   ├── experimentFolder
+│   ├── experimentName
+│   ├── experimentBaseName
+│   ├── saveFormat
+│   ├── postAnalysis
+│   ├── primaryAxis
+│   ├── secondaryAxis
+│   ├── primaryAxisRange
+│   ├── primaryAxisStep
+│   ├── secondaryAxisRange
+│   ├── secondaryAxisStep
+│   ├── scanInterval
+│   ├── numberOfScans
+│   ├── pulseInterval
+│   ├── experimentTime
+│   ├── sweepParams
+│   ├── pulserPort
+│   ├── scannerPort
+│   ├── dllFile
+│   ├── multiplexerPort
+│   ├── transducerHolderHeight
+│   ├── scannerMaxDimensions
+│   ├── fileName
+│   ├── omega_scaled
+│   ├── dt
+│   └── f_s
+└── acoustics
+    ├── voltage_echo_forward
+    ├── voltage_echo_reverse
+    ├── time
+    ├── time_collected
+    ├── collection_index
+    ├── X
+    └── Z
+'''
 
-#     This class extends the AcousticsDatabase class to provide additional functionality
-#     for working with time-frequency map data.
-#     """
+
+'''Example output of print_schema for scan database
+<HDF5 file "091626_singleroll_scan_1mm_multiplexer.h5" (mode r+)>
+|--<HDF5 dataset "config_metadata": shape (), type "|O"> [0.00 MB]
+|
+|--<HDF5 group "/first_break_aligned" (7 members)>
+|  |--<HDF5 dataset "amplitude": shape (2, 151, 31), type "<f4"> [0.04 MB]
+|  |  |--'crop': [   0 7500]  <int64, shape=(2,)>
+|  |--<HDF5 dataset "cwt": shape (2, 151, 31, 100, 17111), type "<c8"> [122217.70 MB]
+|  |  |--'wavelet_name': cmor2.0-1.0 
+|  |  |--'freqs_of_interest': [  450000. ... 22500000.]  <float64, shape=(100,)>
+|  |  |--'scales': [277.78 ...   5.56]  <float64, shape=(100,)>
+|  |--<HDF5 dataset "fft_data": shape (2, 151, 31, 8556), type "<c8"> [611.12 MB]
+|  |  |--'freq_array': [       0.   ... 62496347.38]  <float64, shape=(8556,)>
+|  |  |--'window': hanning 
+|  |--<HDF5 dataset "hilbert": shape (2, 151, 31, 17111), type "<c8"> [1222.18 MB]
+|  |  |--'from_group': <HDF5 group "/preprocessed_data" (2 members)> 
+|  |  |--'rollbacks': [2889    0]  <int64, shape=(2,)>
+|  |  |--'time_array': [ 20000. ... 156880.]  <float64, shape=(17111,)>
+|  |--<HDF5 dataset "tof": shape (2, 151, 31), type "<f4"> [0.04 MB]
+|  |  |--'threshold_fraction': 0.1  <float64, shape=()>
+|  |  |--'from_group': first_break_aligned 
+|  |  |--'crop': [   0 7500]  <int64, shape=(2,)>
+|  |--<HDF5 dataset "waveforms": shape (2, 151, 31, 17111), type "<f4"> [611.09 MB]
+|  |  |--'from_group': <HDF5 group "/preprocessed_data" (2 members)> 
+|  |  |--'rollbacks': [2889    0]  <int64, shape=(2,)>
+|  |  |--'time_array': [ 20000. ... 156880.]  <float64, shape=(17111,)>
+|  |--<HDF5 dataset "x_corr": shape (2, 151, 31, 17111), type "<f4"> [611.09 MB]
+|  |  |--'time_array': [ 20000. ... 156880.]  <float64, shape=(17111,)>
+|  |  |--'mode': same 
+|  |  |--'mother_waveform': [0. ... 0.]  <float64, shape=(440,)>
+|  |  |--'mother_time_array': [20000. ... 23512.]  <float64, shape=(440,)>
+|  |  |--'mother_frequency': 2.25  <float64, shape=()>
+|  |  |--'lags': [ -878 ... 16232]  <int64, shape=(17111,)>
+|
+|--<HDF5 group "/indexed_parameters" (4 members)>
+|  |--<HDF5 dataset "X": shape (151, 31), type "<f4"> [0.02 MB]
+|  |--<HDF5 dataset "Z": shape (151, 31), type "<f4"> [0.02 MB]
+|  |--<HDF5 dataset "collection_index": shape (151, 31), type "<f4"> [0.02 MB]
+|  |--<HDF5 dataset "time_collected": shape (151, 31), type "<f4"> [0.02 MB]
+|
+|--<HDF5 group "/preprocessed_data" (2 members)>
+|  |--<HDF5 dataset "hilbert": shape (2, 151, 31, 20000), type "<c8"> [1428.53 MB]
+|  |  |--'time_array': [ 20000. ... 179992.]  <float64, shape=(20000,)>
+|  |--<HDF5 dataset "waveforms": shape (2, 151, 31, 20000), type "<f4"> [714.26 MB]
+|  |  |--'lower_fs_coeff': 0.004  <float64, shape=()>
+|  |  |--'upper_fs_coeff': 0.2  <float64, shape=()>
+|  |  |--'filter_order': 3  <int64, shape=()>
+|  |  |--'time_array': [ 20000. ... 179992.]  <float64, shape=(20000,)>
+|
+|--<HDF5 group "/raw_data" (2 members)>
+|  |--<HDF5 dataset "hilbert": shape (2, 151, 31, 20000), type "<c8"> [1428.53 MB]
+|  |  |--'time_array': [ 20000. ... 179992.]  <float64, shape=(20000,)>
+|  |--<HDF5 dataset "waveforms": shape (2, 151, 31, 20000), type "<f4"> [714.26 MB]
+|  |  |--'time_array': [ 20000. ... 179992.]  <float64, shape=(20000,)>
+'''

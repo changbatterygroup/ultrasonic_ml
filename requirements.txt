@@ -10,3 +10,4 @@ holoviews
 bokeh
 moviepy
 PyWavelets
+torch
