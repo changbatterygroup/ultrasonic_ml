@@ -1,70 +1,120 @@
+'''HDF5 acoustic databases built from one or more SQLite acquisition files.
+
+`AcousticDatabase` is the base class (parameters, raw data, preprocessing, alignment, analysis and basic plots).
+`AcousticScanDatabase` and `AcousticsSweepDatabase` describe specific experiment types.
+'''
 import sys
-import os 
+import os
+
 os.environ["HDF5_USE_FILE_LOCKING"] = "FALSE" # Disable HDF5 file locking, TODO: check if this is risky
 
+import ast
 import json
-from typing import Any, Iterator    
+import itertools
+from fractions import Fraction
+from pathlib import Path
+from typing import Any, Iterator
 import h5py
 import pprint
 from tqdm import tqdm
 
 import math
 import numpy as np  
-from scipy.signal import butter, sosfiltfilt, hilbert, find_peaks, correlate, correlation_lags
+from scipy.signal import butter, sosfiltfilt, sosfreqz, hilbert, find_peaks, correlate, correlation_lags, resample_poly
 from scipy.interpolate import CubicSpline    
 from scipy.ndimage import maximum_filter
 
 import matplotlib.pyplot as plt
 
-from ..utils import NumpyEncoder
+from ..utils import NumpyEncoder, print_h5_schema
 from .sqlite_datasets import AcousticSQlite
 
 import pywt
 
 
-# TODO: add method or attribute for tracking indices when filling raw data or tracking sqlite file length
 # AcousticDatabase class. Base class. This does not have full functionality
 class AcousticDatabase:
-    '''Base class for acoustic scan databases, providing common functionality for handling HDF5 and SQLite data.
+    '''Base class for acoustic databases, providing common functionality for handling HDF5 and SQLite data.
     analytical frequency domain study https://www.sciencedirect.com/science/article/pii/S2352152X22006016
+
+    One or more SQLite files are consolidated into a single HDF5 file with one dataset per quantity, of shape
+    ``(W, R, *inner, T)``::
+
+        W     : waveform channels (waveform_labels). Always axis 0.
+        R     : records. Each SQLite file contributes a block of R_i records; blocks are concatenated along R.
+        inner : experiment specific axes that must match between files, e.g. (X, Z) for scans, () for sweeps.
+        T     : time samples.
+
+    Child classes describe ONE SQLite file through the hooks `block_shape` and `block_index`.
+    The base class handles everything that spans files (offsets, parameter merging, alignment, indexing).
     '''
-    
-    def __init__(self, parent_folder: str, h5_name: str, sqlite_path: str | None = None):
+
+    # parameters that must be identical across SQLite files. Mismatch always raises.
+    MUST_MATCH = ('experiment', 'collectionMode', 'collectionDirection', 'pulserType')
+    # parameters that define the time axis. Mismatch handled by `on_mismatch` ('crop' or 'resample').
+    TIME_KEYS = ('samples', 'dt', 'f_s', 'measureTime', 'measureDelay')
+    # per-row SQLite columns written to indexed_parameters with shape (R, *inner)
+    ROW_COLUMNS = ('collection_index', 'time_collected')
+    # drop the R axis when there is only a single record (legacy shape for single scans)
+    squeeze_single = False
+    # target size of a chunk in the HDF5 datasets, and size of the chunk cache when opening the file
+    chunk_mb = 1
+    chunk_cache_mb = 64
+
+    def __init__(self, parent_folder: str, h5_name: str, sqlite_paths: str | Path | list | None = None,
+                 on_mismatch: str | list[str] = 'raise', sqlite_path: str | Path | None = None):
         '''Initialize the AcousticDatabase.
-        
+
         Parameters
         ----------
         parent_folder : str
-            The folder containing the SQlite file.
+            The folder containing the HDF5 file.
         h5_name : str
-            The path to the HDF5 file.
-        sqlite_path : str | None, optional
-            The path to the SQLite database file, by default None.
+            The name of the HDF5 file.
+        sqlite_paths : str | Path | list | None, optional
+            The path or list of paths to the SQLite database files, by default None.
+            Files are concatenated along the record axis R in the order given.
+        on_mismatch : str | list[str], optional
+            How to handle parameters that differ between SQLite files, by default 'raise'. Options (can be combined):
+                'raise'     : raise a ValueError.
+                'crop'      : time axis with the same dt -> crop to the common time window.
+                              inner axes (e.g. scan grid) -> crop to the common leading grid (assumes the same start position).
+                'resample'  : time axis with different dt -> resample to the coarsest dt, then crop to the common time window.
+                'intersect' : waveform channels -> keep only the channels shared by all files.
+        sqlite_path : str | Path | None, optional
+            Deprecated alias for a single entry in `sqlite_paths`.
         '''
         self.parent_folder = parent_folder
         self.h5_name = f'{self.parent_folder}/{h5_name}'
-        try: self.sqlite_database = AcousticSQlite(sqlite_path) # TODO: add error check
-        except Exception as e: print(f"Error occurred while initializing SQLite database: {e}")
+
+        # Prefer the current plural argument; fall back to the deprecated alias.
+        if sqlite_paths is None: sqlite_paths = sqlite_path
+        # Allow construction without SQLite sources (e.g. opening an existing HDF5 file).
+        if sqlite_paths is None: sqlite_paths = []
+        self.sqlite_paths = [str(sqlite_paths)] if isinstance(sqlite_paths, (str, Path)) else [str(p) for p in sqlite_paths]
+        self.on_mismatch = {on_mismatch} if isinstance(on_mismatch, str) else set(on_mismatch)
+
         self.shape = None
         self.len = None
         self.parameters = {}
-        
-        try: 
+
+        try:
             self.load_parameters()
-        except KeyError as e: 
+        except KeyError as e:
             print(e)
             print('Run parameter setup functions')
             pass
-    
-    __len__ = lambda self: self.len if self.len else len(self.sqlite_database) if self.sqlite_database else 0
-    
+
+    __len__ = lambda self: self.len if self.len else 0
+
     # -------------------------------------------------------------------------
     # Database
     # -------------------------------------------------------------------------
-        
-    def open_h5(self, mode='a'): 
-        '''Open the HDF5 file.
-        
+
+    def open_h5(self, mode='a'):
+        '''Open the HDF5 file. The chunk cache is set to `chunk_cache_mb` per dataset, so that
+        chunk-ordered reads and writes (see `index_generator`) do not re-read chunks from disk.
+
         Parameters
         ----------
         mode : str, optional
@@ -75,8 +125,21 @@ class AcousticDatabase:
         h5py.File
             The open h5py file.
         '''
-        return h5py.File(self.h5_name, mode)
-    
+        return h5py.File(self.h5_name, mode, rdcc_nbytes=self.chunk_cache_mb*2**20, rdcc_nslots=1_000_003)
+
+    def _iter_sqlite(self) -> Iterator[tuple[int, AcousticSQlite]]:
+        '''Open the SQLite files one at a time. Only one connection is open at a time and it is closed after use.
+
+        Yields
+        ------
+        tuple[int, AcousticSQlite]
+            The file index and the open SQLite database.
+        '''
+        if not self.sqlite_paths: raise ValueError('No sqlite_paths given')
+        for f, path in enumerate(self.sqlite_paths):
+            with AcousticSQlite(path) as db:
+                yield f, db
+
     def get_check_group(self, h5, group_name: str):
         '''Check if the waveform group exists and return the waveforms and hilbert data.
 
@@ -95,58 +158,56 @@ class AcousticDatabase:
         try: return h5[group_name]['waveforms'], h5[group_name]['hilbert']
         except KeyError as e: print(e, f'Run setup for {group_name} first')
 
-    def _print_schema(self, h5, tab: str = ''):
-        '''Recursively print the schema of the HDF5 file.
-        
+    def print_schema(self):
+        '''Print the schema of the HDF5 file. See `utils.print_h5_schema`.'''
+        print_h5_schema(self.h5_name)
+
+    def print_sqlite_schema(self, file_index: int = 0):
+        '''Print the schema of one of the SQLite databases.
+
         Parameters
         ----------
-        h5 : h5py.File
-            The open h5py file.
-        tab : str, optional
-            The tab spacing for the schema print, by default ''.
+        file_index : int, optional
+            Index into `sqlite_paths` of the file to print, by default 0.
         '''
-        for name, obj in h5.items():
-            size_kb = 0.0
-            if hasattr(obj, 'id') and hasattr(obj.id, 'get_storage_size'):
-                size_kb = obj.id.get_storage_size() / (1024 * 1024)  # Convert bytes to MB
-                print(f"{tab}|--{obj} [{size_kb:.2f} MB]")
-                for k,v in obj.attrs.items(): 
-                    try: print(f"{tab}|  |--'{k}': {v}  <{v.dtype}, shape={v.shape}>")
-                    except: print(f"{tab}|  |--'{k}': {v} ")
-            else:
-                print(f"{tab}|")
-                print(f"{tab}|--{obj}")
-            if isinstance(obj, h5py.Group):
-                self._print_schema(obj, tab + '|  ')
-                
-    def print_schema(self): 
-        '''Print the schema of the HDF5 file.'''
-        with self.open_h5() as h5:
-            print(f"{h5}")
-            with np.printoptions(precision=2, threshold=10, edgeitems=1):
-                self._print_schema(h5)
-    
-    def print_sqlite_schema(self): 
-        '''Print the schema of the SQLite database.'''
-        self.sqlite_database.print_schema()
-    
-    def sqlite_to_h5(self): 
-        """Hook to convert the SQLite database to an HDF5 file.
+        with AcousticSQlite(self.sqlite_paths[file_index]) as db:
+            db.print_schema()
+
+    def sqlite_to_h5(self):
+        """Convert the SQLite database(s) to a single HDF5 file.
         This method sets up the parameters, raw dataset, and indexing parameters. """
-        raise NotImplementedError # specific to the child class
+        self.setup_parameters()
+
+        self.setup_raw_dataset()
+        self.fill_raw_dataset(self.idx_sqlite_data_generator())
+
+        self.write_indexed_parameters()
+
+        print(f'\tFinished')
 
     # -------------------------------------------------------------------------
     # Parameters
     # -------------------------------------------------------------------------
             
-    def get_sqlite_parameters(self): 
+    def get_sqlite_parameters(self, db: AcousticSQlite):
         # TODO: finish filling these out. Use descriptions from Sam's UltrasonicTesting/runUltrasonicExperiment.py, in the sweep branch.
-        # TODO: Make template a part of docs page. 
-        '''Get the parameters from the SQLite database and return them as a dictionary with units and descriptions.'''
+        # TODO: Make template a part of docs page.
+        '''Get the parameters from one SQLite database and return them as a dictionary with units and descriptions.
+
+        Parameters
+        ----------
+        db : AcousticSQlite
+            The open SQLite database to read the parameters from.
+
+        Returns
+        -------
+        dict
+            The parameters of this SQLite file.
+        '''
         # with units and descriptions
         parameters = { # TODO: redo filling multiplexer measurments with scanned/changing offsets and gains.
             'experiment': {
-                'value': self.sqlite_database.parameters['experiment'],
+                'value': db.parameters['experiment'],
                 'description': '''options: 
                     'move': move the transducers 
                     'single pulse': perform a single test pulse
@@ -154,60 +215,60 @@ class AcousticDatabase:
                     'single scan': perform a single 2D scan/ 'multi scan': repeat a 2D scan with a set frequency
                     'sweep': repeat pulse changing through parameters given in sweepParameters ''' },
             'collectionMode': {
-                'value': self.sqlite_database.parameters['collectionMode'],
+                'value': db.parameters['collectionMode'],
                 'description': '''options:
                     'echo': collect the echo signal from the transducer
                     'transmission': collect the transmitted signal from the transducer
                     'both': collect both echo and transmitted signals''' },
             'pulserType': {
-                'value': self.sqlite_database.parameters['pulserType'],
+                'value': db.parameters['pulserType'],
                 'description': '''options:
                     'standard': single wave CompactPulser. 
                     'tone burst': USBUT350 tone burst pulser'''},
             'transducerFrequency': {
-                'value': self.sqlite_database.parameters['transducerFrequency'], 
+                'value': db.parameters['transducerFrequency'], 
                 'unit': 'MHz', 
                 'description': 'Transducer center frequency'}, 
             'measureTime': {
-                'value': self.sqlite_database.parameters['measureTime'], 
+                'value': db.parameters['measureTime'], 
                 'unit': 'us', 
                 'description': 'Approx measurement time, in us. Note this can be changed by the picoscope time interval based on samples. Changes to the measureTime will be printed in the console when the script is run'},
             'measureDelay': {
-                'value': self.sqlite_database.parameters['measureDelay'], 
+                'value': db.parameters['measureDelay'], 
                 'unit': 'us', 
                 'description': 'Approx delay after trigger to start measuring, in us'},
             'voltageRange': {
-                'value': self.sqlite_database.parameters['voltageRange'], 
+                'value': db.parameters['voltageRange'], 
                 'unit': 'V', 
                 'description': 'Picoscope voltage range for transmission transducer in V. Note this is the total range: 1 V = [-0.5 V, 0.5 V]'},
             'waves': {
-                'value': self.sqlite_database.parameters['waves'],
+                'value': db.parameters['waves'],
                 'description': 'Number of waves to collect and average'},
             'samples': {
-                'value': self.sqlite_database.parameters['samples'],
+                'value': db.parameters['samples'],
                 'description': 'Number of data points per wave'},
             'dt': {
-                'value': self.sqlite_database.parameters['dt'], 
+                'value': db.parameters['dt'], 
                 'unit': 's', 
                 'description': 'Sampling interval'},
             'f_s': {
-                'value': self.sqlite_database.parameters['f_s'], 
+                'value': db.parameters['f_s'], 
                 'unit': 'Hz', 
                 'description': 'Sampling frequency'},
             'pulserPort': {
-                'value': self.sqlite_database.parameters['pulserPort'],
+                'value': db.parameters['pulserPort'],
                 'description': 'COM port for the pulser'},
             'multiplexer': {
-                'value': self.sqlite_database.parameters['multiplexer'],
+                'value': db.parameters['multiplexer'],
                 'description': 'True/False: whether a multiplexer is used'},
             'collectionDirection': {
-                'value': self.sqlite_database.parameters['collectionDirection'],
+                'value': db.parameters['collectionDirection'],
                 'description': 'forward/reverse/both'},
             'picoModule': {
-                'value': self.sqlite_database.parameters['picoModule'],
+                'value': db.parameters['picoModule'],
                 'description': ''},
             'pulseModule': {
-                'value': self.sqlite_database.parameters['pulseModule'],
+                'value': db.parameters['pulseModule'],
                 'description': ''},
         }
         
@@ -215,77 +276,77 @@ class AcousticDatabase:
         # scan specific parameters
         if 'scan' in parameters['experiment']['value']:
             for k in  ['primaryAxis','secondaryAxis']: 
-                parameters[k] = { 'value': self.sqlite_database.parameters[k]}
+                parameters[k] = { 'value': db.parameters[k]}
             for k in ['primaryAxisRange', 'primaryAxisStep', 'secondaryAxisRange', 'secondaryAxisStep']: 
                 parameters[k] = {
-                    'value': self.sqlite_database.parameters[k], 
+                    'value': db.parameters[k], 
                     'unit': 'mm'}  
             parameters['scannerPort'] = {
-                'value': self.sqlite_database.parameters['scannerPort'],
+                'value': db.parameters['scannerPort'],
                 'description': 'Scanner port name' }
             
         # repeat measurement specific parameters
         if 'multi' in parameters['experiment']['value'] or 'repeat' in parameters['experiment']['value']:
             parameters['scanInterval'] =  {
-                'value': self.sqlite_database.parameters['scanInterval'], 
+                'value': db.parameters['scanInterval'], 
                 'unit': 's',
                 'description': 'For multi scans: Minimum time between start of scans'}
             parameters['numberOfScans'] = {
-                'value': self.sqlite_database.parameters['numberOfScans'],
+                'value': db.parameters['numberOfScans'],
                 'description': 'For multi scans: Number of times to run the scan'}
             parameters['pulseInterval'] = {
-                'value': self.sqlite_database.parameters['pulseInterval'],
+                'value': db.parameters['pulseInterval'],
                 'unit': 's',
                 'description': 'For repeat pulse: Minimum time between pulse collection, in seconds' }
             parameters['experimentTime'] = {
-                'value': self.sqlite_database.parameters['experimentTime'],
+                'value': db.parameters['experimentTime'],
                 'unit': 's',
                 'description': 'For repeat pulse: Time to collect data, in seconds' }
         # sweep specific parameters
         if 'sweep' in parameters['experiment']['value']:
             parameters['sweepParameters'] = {
-                'value': self.sqlite_database.parameters['sweepParameters'],
+                'value': db.parameters['sweepParams'],
                 'description': 'For sweep: Parameters to sweep through, in the format of a dictionary. Example: {"transducerFrequency": [1, 2, 3], "measureTime": [10, 20]}'} 
         
         ### collection mode ###
         if parameters['collectionMode']['value'] == 'transmission' or parameters['collectionMode']['value'] == 'both': 
             print('autoRange')
             parameters['autoRange'] = {
-                'value': self.sqlite_database.parameters['autoRange'], 
+                'value': db.parameters['autoRange'], 
                 'description': 'Set the oscilloscope to rerun measurements where the voltage range of the wave has significantly changed. This enables the tightest possible voltageRange to be used, increasing the accuracy of low intensity signals without cutting off high intensity ones. For transmission measurements, this changes the voltage range on the oscilloscope'}
             print('Auto range is', parameters['autoRange']['value'])
             if parameters['autoRange']['value']: # TODO: check
                 if parameters['collectionDirection']['value'] == 'forward' or parameters['collectionDirection']['value'] == 'both': 
                     parameters['voltageOffsetForward'] = {
-                        'value': self.sqlite_database.parameters['voltageOffsetForward'], 
+                        'value': db.parameters['voltageOffsetForward'], 
                         'unit': 'V'}                
                 if parameters['collectionDirection']['value'] == 'reverse' or parameters['collectionDirection']['value'] == 'both': 
                     parameters['voltageOffsetReverse'] = {
-                        'value': self.sqlite_database.parameters['voltageOffsetReverse'], 
+                        'value': db.parameters['voltageOffsetReverse'], 
                         'unit': 'V'}
         elif parameters['collectionMode']['value'] == 'echo' or parameters['collectionMode']['value'] == 'both': 
             parameters['autoRangeEcho'] = {
-                'value': self.sqlite_database.parameters['autoRangeEcho'], 
+                'value': db.parameters['autoRangeEcho'], 
                 'description': 'Set the oscilloscope to rerun measurements where the voltage range of the wave has significantly changed. This enables the tightest possible voltageRange to be used, increasing the accuracy of low intensity signals without cutting off high intensity ones. For echo measurements, this can add significant overhead (2-3x increase in collection time) for each waveform where the range changes'}
             if parameters['autoRangeEcho']['value']: 
                 if parameters['collectionDirection']['value'] == 'forward' or parameters['collectionDirection']['value'] == 'both': 
                     parameters['voltageOffsetForward'] = {
-                        'value': self.sqlite_database.parameters['voltageOffsetForward'], 
+                        'value': db.parameters['voltageOffsetForward'], 
                         'unit': 'V'}                
                 if parameters['collectionDirection']['value'] == 'reverse' or parameters['collectionDirection']['value'] == 'both': 
                     parameters['voltageOffsetReverse'] = {
-                        'value': self.sqlite_database.parameters['voltageOffsetReverse'], 
+                        'value': db.parameters['voltageOffsetReverse'], 
                         'unit': 'V'}
         
         ### pulser type ###
         if parameters['pulserType']['value'] == 'tone burst': 
             parameters['halfCycles'] = {
-                'value': self.sqlite_database.parameters['halfCycles'], 
+                'value': db.parameters['halfCycles'], 
                 'description': 'Number of half-cycles in a tone burst pulse. Minimum 1, maximum 32'}
 
         if parameters['multiplexer']['value']:
             for k in  ['multiplexerPort','rfSwitch', 't0PulseSwitch', 't0ReceiveSwitch', 't1PulseSwitch', 't1ReceiveSwitch']:
-                parameters[k] = self.sqlite_database.parameters[k]
+                parameters[k] = {'value': db.parameters[k]}
         
         ####################################################
         # To format in the parameters table by index
@@ -296,8 +357,8 @@ class AcousticDatabase:
         ####################################################
         # for plotting
         ####################################################        
-        parameters['time_array'] = self.sqlite_database.fetch_time()
-        parameters['waveform_labels'] = self.sqlite_database.waveform_columns
+        parameters['time_array'] = db.fetch_time()
+        parameters['waveform_labels'] = db.waveform_columns
         
         return parameters
      
@@ -327,31 +388,348 @@ class AcousticDatabase:
             self.len = self.parameters['len']
         print('\tFinished.')
 
-    def setup_parameters(self): 
-        """Hook to setup the parameters for the dataset. Gets the parameters from the SQLite database and calculates the shape and length of the dataset. Saves the parameters to the HDF5 file."""
-        raise NotImplementedError # specific to the child class. must also set time_array, shape, and len
+    def setup_parameters(self):
+        """Setup the parameters for the dataset from all SQLite files. Merges the per-file parameters, aligns the time axis,
+        computes the record offsets and the shape ``(W, R, *inner, T)`` of the dataset, and saves the parameters to the HDF5 file."""
+        print('Setting up parameters in HDF5 dataset...')
+        per_file, blocks, rows_per_file = [], [], []
+        for _, db in self._iter_sqlite():
+            p = self.get_sqlite_parameters(db)
+            per_file.append(p)
+            blocks.append(tuple(int(b) for b in self.block_shape(db, p)))
+            rows_per_file.append(len(db))
+
+        parameters, varying = self._merge_parameters(per_file)
+        labels = self._merge_waveform_labels(per_file)
+        time_array, alignment = self._align_time(per_file)
+        inner = self._merge_inner_shapes(blocks)
+        if alignment is not None: # time axis changed, update the parameters that describe it
+            for k in ('dt', 'f_s', 'samples'): parameters[k].pop('varying', None)
+            parameters['dt']['value'] = alignment['dt']*1e-9 # time_array is in ns
+            parameters['f_s']['value'] = 1/parameters['dt']['value']
+            parameters['samples']['value'] = len(time_array)
+
+        offsets = [int(o) for o in np.cumsum([0] + [b[0] for b in blocks])]
+        squeezed = self.squeeze_single and offsets[-1] == 1
+        middle = inner if squeezed else (offsets[-1], *inner)
+
+        parameters.update({
+            'time_array': time_array,
+            'waveform_labels': labels,
+            'shape': (len(labels), *middle, len(time_array)),
+            'len': math.prod(middle),
+            'squeezed': squeezed,               # True if the R axis was dropped (single record)
+            'source_files': self.sqlite_paths,  # file_index -> SQLite path
+            'block_shapes': blocks,             # (R_i, *inner_i) of each file before cropping
+            'rows_per_file': rows_per_file,
+            'offsets': offsets,                 # records of file f are R[offsets[f]:offsets[f+1]]
+            'varying_parameters': varying,      # parameters written to indexed_parameters with shape (R,)
+            'alignment': alignment,             # time axis alignment applied to each file, None if not needed
+            })
+        self.parameters = parameters
+        self.shape = tuple(parameters['shape'])
+        self.len = parameters['len']
+
+        self.save_parameters()
+
+    @staticmethod
+    def _same(a, b) -> bool:
+        '''Check if two parameter values are equal. Works for arrays, strings, and None.
+
+        Parameters
+        ----------
+        a : Any
+            First parameter value.
+        b : Any
+            Second parameter value.
+        '''
+        try: return bool(np.array_equal(a, b))
+        except Exception: return a == b
+
+    def _merge_parameters(self, per_file: list[dict]) -> tuple[dict, list[str]]:
+        '''Merge the parameters of several SQLite files.
+        Parameters equal in all files are kept as they are. Parameters that differ get the list of per-file values as 'value',
+        and are written to indexed_parameters with shape (R,) by `write_indexed_parameters`.
+        time_array and waveform_labels are handled by `_align_time` and `_merge_waveform_labels`.
+
+        Parameters
+        ----------
+        per_file : list[dict]
+            The parameters of each SQLite file, from `get_sqlite_parameters`.
+
+        Returns
+        -------
+        tuple[dict, list[str]]
+            The merged parameters, and the names of the parameters that vary between files.
+        '''
+        merged, varying = {}, []
+        keys = dict.fromkeys(k for p in per_file for k in p if k not in ('time_array', 'waveform_labels')) # ordered union
+        for k in keys:
+            entries = [p.get(k) for p in per_file]
+            values = [e.get('value') if isinstance(e, dict) else e for e in entries]
+            merged[k] = dict(next(e for e in entries if e is not None))
+            if all(self._same(v, values[0]) for v in values): continue
+
+            if k in self.MUST_MATCH: raise ValueError(f"Parameter '{k}' differs between SQLite files: {values}")
+            merged[k]['value'] = values
+            merged[k]['varying'] = True
+            if k not in self.TIME_KEYS: varying.append(k) # time parameters are resolved by _align_time
+        return merged, varying
+
+    def _merge_waveform_labels(self, per_file: list[dict]) -> list[str]:
+        '''Get the waveform channels (W axis) shared by all SQLite files.
+
+        Parameters
+        ----------
+        per_file : list[dict]
+            The parameters of each SQLite file, from `get_sqlite_parameters`.
+
+        Returns
+        -------
+        list[str]
+            The waveform labels, in the order of the first file.
+        '''
+        labels = [list(p['waveform_labels']) for p in per_file]
+        if all(l == labels[0] for l in labels): return labels[0]
+        if 'intersect' not in self.on_mismatch:
+            raise ValueError(f"Waveform channels differ between SQLite files: {labels}. Use on_mismatch='intersect' to keep the shared channels.")
+
+        common = [l for l in labels[0] if all(l in other for other in labels)]
+        if not common: raise ValueError('No waveform channels are shared by all SQLite files')
+        print(f'Keeping the waveform channels shared by all files: {common}')
+        return common
+
+    def _merge_inner_shapes(self, blocks: list[tuple]) -> tuple:
+        '''Get the inner shape (block shape without R) shared by all SQLite files.
+
+        Parameters
+        ----------
+        blocks : list[tuple]
+            The block shape ``(R_i, *inner_i)`` of each SQLite file, from `block_shape`.
+
+        Returns
+        -------
+        tuple
+            The inner shape of the dataset.
+        '''
+        inners = [tuple(b[1:]) for b in blocks]
+        if all(i == inners[0] for i in inners): return inners[0]
+        if 'crop' not in self.on_mismatch:
+            raise ValueError(f"Inner shapes differ between SQLite files: {inners}. Use on_mismatch='crop' to crop to the common grid.")
+
+        print('Warning: cropping inner axes to the common leading grid. This assumes every file starts at the same position.')
+        return tuple(int(n) for n in np.min(inners, axis=0))
+
+    def _align_time(self, per_file: list[dict]) -> tuple[np.ndarray, dict | None]:
+        '''Find the common time axis of all SQLite files.
+        Identical time arrays are used as they are. Otherwise, depending on `on_mismatch`:
+            'crop'     : same dt -> keep the common time window. Exact, as long as the offsets are whole samples.
+            'resample' : different dt -> resample each file to the coarsest dt (scipy.signal.resample_poly), then crop.
+
+        Parameters
+        ----------
+        per_file : list[dict]
+            The parameters of each SQLite file, from `get_sqlite_parameters`.
+
+        Returns
+        -------
+        tuple[np.ndarray, dict | None]
+            The common time array (ns), and the alignment (None if not needed):
+            {'mode', 'dt' (ns), 'files': [{'up', 'down', 'start', 'n'}, ...]}. File f is resampled by up/down, then samples
+            [start, start+n) are kept.
+        '''
+        times = [np.asarray(p['time_array'], dtype='f8') for p in per_file]
+        if all(len(t) == len(times[0]) and np.allclose(t, times[0]) for t in times): return times[0], None
+
+        dts = [float(np.median(np.diff(t))) for t in times]
+        same_dt = bool(np.allclose(dts, dts[0], rtol=1e-6))
+        if same_dt and not self.on_mismatch & {'crop', 'resample'}:
+            raise ValueError("Time arrays differ between SQLite files. Use on_mismatch='crop' to crop to the common time window.")
+        if not same_dt and 'resample' not in self.on_mismatch:
+            raise ValueError(f"Sampling interval differs between SQLite files {dts}. Use on_mismatch='resample' to resample to the coarsest dt.")
+
+        # resampled time grid of each file
+        dt = max(dts)
+        files, grids = [], []
+        for t, dt_f in zip(times, dts):
+            ratio = Fraction(dt_f/dt).limit_denominator(1000) # up/down <= 1
+            files.append({'up': ratio.numerator, 'down': ratio.denominator})
+            grids.append(t[0] + np.arange(math.ceil(len(t)*ratio)) * (dt_f/float(ratio)))
+
+        # common time window
+        start, end = max(g[0] for g in grids), min(g[-1] for g in grids)
+        if end <= start: raise ValueError('The SQLite files have no overlapping time window')
+        for g, file in zip(grids, files):
+            file['start'] = int(np.argmin(np.abs(g - start)))
+            if abs(g[file['start']] - start) > 0.01*dt:
+                raise ValueError('Time grids are offset by a fraction of a sample. They cannot be cropped without interpolation.')
+            file['n'] = int(np.sum(g[file['start']:] <= end + 0.01*dt))
+        n = min(file['n'] for file in files)
+        for file in files: file['n'] = n
+
+        print(f'Aligned time axis of {len(files)} files: dt = {dt} ns, {n} samples from {start} ns')
+        alignment = {'mode': 'crop' if same_dt else 'resample', 'dt': dt, 'files': files}
+        return grids[0][files[0]['start']:files[0]['start'] + n], alignment
+
+    def _align_waveform(self, f: int, waveform: np.ndarray) -> np.ndarray:
+        '''Apply the time alignment of file f (see `_align_time`) to one waveform.
+
+        Parameters
+        ----------
+        f : int
+            The file index.
+        waveform : np.ndarray
+            The waveform as stored in the SQLite file.
+
+        Returns
+        -------
+        np.ndarray
+            The waveform on the common time axis.
+        '''
+        alignment = self.parameters.get('alignment')
+        if not alignment: return waveform
+        a = alignment['files'][f]
+        if a['up'] != a['down']: waveform = resample_poly(waveform, a['up'], a['down'])
+        return waveform[a['start']:a['start'] + a['n']]
+
+    # -------------------------------------------------------------------------
+    # Hooks: describe ONE SQLite file
+    # -------------------------------------------------------------------------
+
+    def block_shape(self, db: AcousticSQlite, parameters: dict) -> tuple[int, ...]:
+        '''Hook: shape of the block that ONE SQLite file fills, excluding the W and T axes: ``(R_i, *inner)``.
+        Example: scan file -> (1, X, Z). Sweep file -> (S_i,).
+
+        Parameters
+        ----------
+        db : AcousticSQlite
+            The open SQLite database.
+        parameters : dict
+            The parameters of this file, from `get_sqlite_parameters`.
+        '''
+        raise NotImplementedError # specific to the child class
+
+    def block_index(self, row: int, block: tuple[int, ...]) -> tuple[int, ...]:
+        '''Hook: position ``(r_local, *inner_idx)`` of a SQLite row inside its file's block.
+        Example: scan -> (0, x, z). Sweep -> (s,).
+
+        Parameters
+        ----------
+        row : int
+            The row of the SQLite acoustics table.
+        block : tuple[int, ...]
+            The block shape of this file, from `block_shape`.
+        '''
+        raise NotImplementedError # specific to the child class
+
+    def row_parameters(self, db: AcousticSQlite) -> dict[str, np.ndarray]:
+        '''Hook: per-row parameters of ONE SQLite file that are not stored as columns, e.g. swept values.
+        Written to indexed_parameters with shape ``(R, *inner)``. None by default.
+
+        Parameters
+        ----------
+        db : AcousticSQlite
+            The open SQLite database.
+
+        Returns
+        -------
+        dict[str, np.ndarray]
+            Parameter name -> numeric array of shape (len(db),).
+        '''
+        return {}
 
     # -------------------------------------------------------------------------
     # Indexing
     # -------------------------------------------------------------------------
-    
-    def setup_indexed_parameters(self, keys, shapes):
+
+    def _source_lookup(self) -> np.ndarray:
+        '''Map every position of the dataset (all axes except W and T) to the SQLite row it is filled from.
+
+        Returns
+        -------
+        np.ndarray
+            Integer array of shape ``(*self.shape[1:-1], 2)`` holding (file_index, row).
+            (-1, -1) where there is no row, e.g. an incomplete scan.
+        '''
+        squeezed = self.parameters['squeezed']
+        middle = tuple(self.shape[1:-1])
+        inner = middle if squeezed else middle[1:]
+
+        lookup = np.full((*middle, 2), -1, dtype=np.int64)
+        for f, (block, n_rows, offset) in enumerate(zip(self.parameters['block_shapes'], self.parameters['rows_per_file'], self.parameters['offsets'])):
+            for row in range(n_rows):
+                r, *inner_idx = self.block_index(row, tuple(block))
+                if r >= block[0] or any(i >= n for i, n in zip(inner_idx, inner)): continue # outside the block, or cropped
+                lookup[tuple(inner_idx) if squeezed else (offset + r, *inner_idx)] = (f, row)
+        return lookup
+
+    def _chunks(self, shape: tuple, itemsize: int, middle: tuple | None = None) -> tuple:
+        '''Chunk shape of about `chunk_mb` for a dataset of shape ``(W, *middle, last)``.
+        W is chunked by 1. By default the middle axes are chunked by 64 for a single axis (e.g. sweeps), 16 for the last two
+        axes (e.g. the X, Z grid of scans), and 1 for any axis before those (e.g. R of scans). The last axis fills the rest.
+        This balances reading one trace [w, ..., :] against reading one image at a single time sample [w, r, :, :, t].
+
+        Parameters
+        ----------
+        shape : tuple
+            The shape of the dataset.
+        itemsize : int
+            Bytes per element, e.g. 4 for 'f4' and 8 for 'c8'.
+        middle : tuple | None, optional
+            Chunk shape of the middle axes, to override the default.
+
+        Returns
+        -------
+        tuple
+            The chunk shape.
+        '''
+        if middle is None:
+            m = tuple(shape[1:-1])
+            if len(m) == 1: middle = (min(m[0], 64),)
+            else: middle = (1,)*(len(m)-2) + tuple(min(n, 16) for n in m[-2:])
+        last = max(1, self.chunk_mb*2**20 // (itemsize*math.prod(middle)))
+        last = min(int(shape[-1]), 2**int(np.log2(last))) # power of 2
+        return (1, *middle, last)
+
+    @staticmethod
+    def _chunk_ordered_ndindex(shape: tuple, chunks: tuple) -> Iterator[tuple]:
+        '''Yield every index of `shape`, one chunk at a time, so that consecutive indices hit the same chunks.
+
+        Parameters
+        ----------
+        shape : tuple
+            The shape to iterate over.
+        chunks : tuple
+            The chunk shape, same length as `shape`.
+        '''
+        for start in itertools.product(*(range(0, n, c) for n, c in zip(shape, chunks))):
+            for local in np.ndindex(*(min(c, n - s) for s, c, n in zip(start, chunks, shape))):
+                yield tuple(s + l for s, l in zip(start, local))
+
+    def index_generator(self) -> Iterator[tuple]:
+        '''Generate indices for all axes except time ``(W, R, *inner)``, in chunk order. Used by every fill_* method.'''
+        return self._chunk_ordered_ndindex(self.shape[:-1], self._chunks(self.shape, 4)[:-1])
+
+    def setup_indexed_parameters(self, keys, shapes, dtypes=None):
         '''Creates the 'indexed_parameters' group in the HDF5 file and sets up datasets for each parameter with the appropriate shape and data type.
-        
+        Existing datasets are replaced.
+
         Parameters
         ----------
         keys : list[str]
             List of parameter names to write.
-        values : list[np.ndarray]
-            List of parameter values to write.
         shapes : list[tuple]
             List of shapes for each parameter.
+        dtypes : list | None, optional
+            List of data types for each parameter, by default 'f4' for all.
         '''
-        for k, s in zip(keys, shapes):
-            with self.open_h5() as h5:
-                grp = h5.require_group('indexed_parameters')
-                grp.require_dataset(k, shape=s, dtype='f4', track_order=True)
-    
+        if dtypes is None: dtypes = ['f4']*len(keys)
+        with self.open_h5() as h5:
+            grp = h5.require_group('indexed_parameters')
+            for k, s, d in zip(keys, shapes, dtypes):
+                if k in grp: del grp[k]
+                grp.create_dataset(k, shape=s, dtype=d, track_order=True)
+
     def fill_indexed_parameter(self, keys, values, shapes, idxs=None): # TODO: better and more scalable way to do keys and values?
         '''Fill parameter datasets with values.
         
@@ -371,23 +749,92 @@ class AcousticDatabase:
                 for k, v, s in tqdm(zip(keys, values, shapes)):
                     # values arrive in collection_index order (first axis fastest, e.g. c = x + z*nx), so fill Fortran-order
                     h5['indexed_parameters'][k][...] = np.array(v).reshape(s, order='F')
-            else: # TODO: fix in future for more than 1D indexing. This is a temporary fix for 1D indexing.
-                for i, idx in enumerate(idxs):
-                    h5['indexed_parameters'][k][idx] = v[i]
-       
+            else:
+                for k, v in zip(keys, values):
+                    for i, idx in enumerate(idxs):
+                        h5['indexed_parameters'][k][idx] = v[i]
+
+    @staticmethod
+    def _as_indexed_array(values: list) -> np.ndarray:
+        '''Convert a list of per-file parameter values to an array for indexed_parameters.
+        float64 if all values are numeric (None -> NaN), otherwise strings.'''
+        if all(v is None or (isinstance(v, (int, float, np.number)) and not isinstance(v, bool)) for v in values):
+            return np.asarray(values, dtype='f8')
+        return np.asarray([str(v) for v in values], dtype=object)
+
     def write_indexed_parameters(self):
-        """Hook to write indexed parameters to the HDF5 file. Calls setup and fill functions with specific indexer. This method should be implemented in the child class."""
-        raise NotImplementedError # specific to the child class   
-           
-    def idx_sqlite_data_generator(self): 
-        '''Hook to generate indexed data from SQLite database. To be used for writing raw data. This method is specific to the shape of the experiment and should be implemented in the child class.'''
-        raise NotImplementedError # specific to the child class
-    
-    # fill ___ with some combination of whatever axis are in the dataset (w_x_z, x_z, w_y, etc.)
-    def ___generator(self): 
-        '''Hook to generate data for filling the raw dataset. This method is specific to the shape of the experiment and should be implemented in the child class.'''
-        raise NotImplementedError # specific to the child class
-    
+        """Write the indexed parameters to the HDF5 file::
+
+            shape (R, *inner): ROW_COLUMNS, `row_parameters` (e.g. swept values), row_in_file, valid
+            shape (R,)       : file_index, and the parameters that vary between files (`varying_parameters`)
+
+        Without an R axis (single record, squeezed) only the ``(*inner)`` datasets are written.
+        Per-row parameters take precedence over per-file parameters with the same name.
+        """
+        middle = tuple(self.shape[1:-1])
+        lookup = self._source_lookup()
+
+        # one value per record
+        per_record = {}
+        if not self.parameters['squeezed']:
+            offsets = np.asarray(self.parameters['offsets'])
+            file_index = np.searchsorted(offsets, np.arange(offsets[-1]), side='right') - 1
+            per_record['file_index'] = file_index
+            for k in self.parameters['varying_parameters']:
+                per_record[k] = self._as_indexed_array(self.parameters[k]['value'])[file_index]
+
+        # one value per position
+        per_position = {'row_in_file': lookup[..., 1], 'valid': lookup[..., 0] >= 0}
+        for f, db in self._iter_sqlite():
+            mask = lookup[..., 0] == f
+            rows = lookup[mask][:, 1]
+            columns = {k: db.fetch_column(k) for k in self.ROW_COLUMNS}
+            columns.update(self.row_parameters(db))
+            for k, column in columns.items():
+                if k not in per_position: per_position[k] = np.full(middle, np.nan)
+                per_position[k][mask] = np.asarray(column, dtype='f8')[rows]
+
+        values = {**per_record, **per_position}
+        keys = list(values)
+        print(f'Writing indexed parameters for: {keys}')
+        shapes = [values[k].shape for k in keys]
+        dtypes = [h5py.string_dtype() if values[k].dtype == object else values[k].dtype for k in keys]
+        self.setup_indexed_parameters(keys, shapes, dtypes)
+        self.fill_indexed_parameter(keys, [values[k] for k in keys], shapes)
+
+    def get_indexed_parameter(self, key: str) -> np.ndarray:
+        '''Read one indexed parameter from the HDF5 file, e.g. to match `time_collected` to an instrument dataset.
+
+        Parameters
+        ----------
+        key : str
+            The indexed parameter, e.g. 'time_collected', 'file_index' or a swept parameter.
+
+        Returns
+        -------
+        np.ndarray
+            The values, shape (R, *inner) or (R,) (see `write_indexed_parameters`).
+        '''
+        with self.open_h5('r') as h5:
+            return h5['indexed_parameters'][key][()]
+
+    def idx_sqlite_data_generator(self) -> Iterator[tuple[tuple, np.ndarray]]:
+        '''Generate (index, waveform) pairs from the SQLite files for filling the raw dataset, in chunk order.
+        Positions without a SQLite row (e.g. an incomplete scan) are skipped and keep the NaN fill value.
+        SQLite files are opened when first needed and closed when the generator finishes.
+        '''
+        labels = self.parameters['waveform_labels']
+        lookup = self._source_lookup()
+        dbs = {}
+        try:
+            for idx in self.index_generator():
+                f, row = lookup[idx[1:]]
+                if f < 0: continue
+                if f not in dbs: dbs[f] = AcousticSQlite(self.sqlite_paths[f])
+                yield idx, self._align_waveform(f, dbs[f].fetch_waveform(labels[idx[0]], int(row)))
+        finally:
+            for db in dbs.values(): db.close()
+
     # -------------------------------------------------------------------------
     # Raw data
     # -------------------------------------------------------------------------
@@ -398,8 +845,8 @@ class AcousticDatabase:
         '''
         with self.open_h5() as h5:
             grp = h5.require_group('raw_data')
-            waveforms_dset = grp.require_dataset('waveforms', shape=self.shape, dtype='f4', track_order=True)
-            hilbert_dset = grp.require_dataset('hilbert', shape=self.shape, dtype='c8', track_order=True)
+            waveforms_dset = grp.require_dataset('waveforms', shape=self.shape, dtype='f4', chunks=self._chunks(self.shape, 4), fillvalue=np.nan, track_order=True)
+            hilbert_dset = grp.require_dataset('hilbert', shape=self.shape, dtype='c8', chunks=self._chunks(self.shape, 8), fillvalue=np.complex64(np.nan), track_order=True)
             waveforms_dset.attrs['time_array'] = self.parameters['time_array']
             hilbert_dset.attrs['time_array'] = self.parameters['time_array']
             
@@ -495,8 +942,101 @@ class AcousticDatabase:
         if self.parameters['f_s']['value'] is None: raise ValueError("Sampling frequency is unavailable")
         f_s = self.parameters['f_s']['value']
         return butter(filter_order, [f_s * lower_fs_coeff, f_s * upper_fs_coeff], btype="bandpass", fs=f_s, output="sos")
+    
+    # TODO: intergrate standards from transducer user manuals. Include the serial number or part number as part of the "paramters" dictionary. This will allow for a more accurate representation of the transducer's characteristics and performance.
+    # TODO: put in information about system, such as your smallest features. This will let you estimate the lowpass limit
+    @staticmethod
+    def _filtfilt_gain(sos: np.ndarray, freqs: np.ndarray, f_s: float) -> np.ndarray:
+        '''Amplitude gain of a filter applied with `sosfiltfilt` (forwards and backwards).
 
-    def setup_preprocessed_data(self, apply_ungain: bool = False, apply_filter: bool = False, lower_fs_coeff: float = 1/250, upper_fs_coeff: float = 1/5, filter_order: int = 3):
+        `sosfreqz` evaluates the complex frequency response H(f) of the second-order sections. Filtering forwards
+        applies H, filtering backwards applies its conjugate, so the combined gain is |H|^2 with zero phase.
+        At a Butterworth cutoff |H| = 1/sqrt(2) (-3 dB), so the filtfilt gain there is 1/2 (-6 dB).
+        In dB: 20*log10(gain), since the gain scales the waveform amplitude.
+
+        Parameters
+        ----------
+        sos : np.ndarray
+            The second-order sections of the filter, e.g. from `_build_filter_sos`.
+        freqs : np.ndarray
+            The frequencies to evaluate, in Hz.
+        f_s : float
+            The sampling frequency, in Hz.
+
+        Returns
+        -------
+        np.ndarray
+            The amplitude gain at each frequency, from 0 to 1.
+        '''
+        _, h = sosfreqz(sos, worN=np.asarray(freqs, dtype='f8'), fs=f_s)
+        return np.abs(h)**2
+
+    def _transducer_frequencies(self) -> np.ndarray:
+        '''Transducer frequencies (MHz) in the data: the swept values if transducerFrequency was swept (or differs between
+        files), otherwise the single parameter value.'''
+        try: return np.unique(self.get_indexed_parameter('transducerFrequency'))
+        except KeyError: return np.unique(np.atleast_1d(np.asarray(self.parameters['transducerFrequency']['value'], dtype='f8')))
+    
+    def check_filter_parameters(self, lower_fs_coeff: float, upper_fs_coeff: float, filter_order: int, idx: tuple | None = None):
+        '''Build the bandpass filter, print its cutoffs and its gain at the transducer frequencies, plot its response over
+        the spectrum of one raw waveform, and ask the user to confirm before continuing.
+
+        The gain is the squared filter response, since `sosfiltfilt` applies the filter forwards and backwards
+        (zero phase): the cutoffs are at -6 dB, not -3 dB. Exits the interpreter (sys.exit) if the user does not answer 'y'.
+
+        Parameters
+        ----------
+        lower_fs_coeff : float
+            Highpass filter lower limit of lower_fs_coeff*f_s.
+        upper_fs_coeff : float
+            Lowpass filter upper limit of upper_fs_coeff*f_s.
+        filter_order : int
+            The order of the filter.
+        idx : tuple | None, optional
+            Index of the middle axes of the raw waveform whose spectrum is plotted, by default None (the first one).
+
+        Returns
+        -------
+        Any
+            The second-order sections of the filter.
+        '''
+        sos = self._build_filter_sos(lower_fs_coeff, upper_fs_coeff, filter_order)
+        f_s = self.parameters['f_s']['value'] # Hz
+        f_transducer = self._transducer_frequencies() # MHz
+        print(f'Sampling rate {f_s/1e6:.1f} MHz. Bandpass {f_s*lower_fs_coeff/1e6:.3g} - {f_s*upper_fs_coeff/1e6:.3g} MHz (-6 dB), order {filter_order}')
+
+        # Gain at the lowest, middle and highest transducer frequency
+        checks = np.unique(f_transducer[[0, len(f_transducer)//2, -1]])
+        for f, g in zip(checks, self._filtfilt_gain(sos, checks*1e6, f_s)):
+            print(f'  transducer {f:.3g} MHz: gain {g:.3f} ({20*np.log10(g):.1f} dB)' + ('  <-- attenuated' if g < 0.9 else ''))
+
+        # Filter response over the spectrum of one raw waveform per channel
+        idx = (0,)*(len(self.shape) - 2) if idx is None else tuple(idx)
+        with self.open_h5('r') as h5: raw = h5['raw_data']['waveforms'][(slice(None), *idx)] # (W, T)
+        freq = np.fft.rfftfreq(raw.shape[-1], d=1/f_s)[1:] # Hz, without DC for the log axis
+        spectra = np.abs(np.fft.rfft(np.nan_to_num(raw - np.nanmean(raw, axis=-1, keepdims=True)), axis=-1))[:, 1:]
+        spectra_db = 20*np.log10(spectra/np.max(spectra, axis=-1, keepdims=True) + 1e-12)
+
+        fig, ax = self._stacked_axes(1, width=7, height=3.5)
+        a = ax[0]
+        self._plot_channels(a, freq/1e6, spectra_db, 'Frequency (MHz)', 'dB (spectra normalized to max)', alpha=0.6, linewidth=0.8)
+        a.plot(freq/1e6, 20*np.log10(self._filtfilt_gain(sos, freq, f_s) + 1e-12), color='k', linewidth=1.5, label='filter gain (filtfilt)')
+        a.axvspan(f_transducer.min()*0.98, f_transducer.max()*1.02, color='gray', alpha=0.2, label='transducer frequencies')
+        for f in (f_s*lower_fs_coeff, f_s*upper_fs_coeff): a.axvline(x=f/1e6, color='k', linestyle=':', linewidth=1)
+        a.set_xscale('log')
+        a.set_ylim(-80, 5)
+        handles, _ = a.get_legend_handles_labels()
+        bottom = self._figure_legend(fig, handles, ncol=(len(raw) + 2)//2) # W channels + filter gain + transducer band
+        self._show(fig, f'Bandpass check, raw spectrum at idx={idx}', bottom)
+        plt.show() # draw before the prompt
+
+        prompt = "Are you satisfied with these filter parameters? (y - proceed with calculation / n - exit): "
+        answer = input(prompt).strip().lower()
+        if answer == 'y': return sos
+        print("Parameters rejected, exiting.")
+        sys.exit(0)
+
+    def setup_preprocessed_data(self, apply_ungain: bool = False, apply_filter: bool = False, lower_fs_coeff: float = 1/2500, upper_fs_coeff: float = 1/5, filter_order: int = 3, check_filter: bool = True):
         '''Setup preprocessed group, dataset, and attributes
         
         Parameters
@@ -511,16 +1051,21 @@ class AcousticDatabase:
             Lowpass filter upper limit of upper_fs_coeff*f_s.
         filter_order : int
             The order of the filter.
+        check_filter : bool
+            Show the filter response and ask for confirmation before filtering, see `check_filter_parameters`.
+            By default True.
         '''
         metadata = {}
         with self.open_h5() as h5:
             grp = h5.require_group('preprocessed_data')
-            waveform_dset = grp.require_dataset('waveforms', shape=self.shape, dtype='f4', track_order=True)
-            hilbert_dset = grp.require_dataset('hilbert', shape=self.shape, dtype='c8', track_order=True)
-            
+            waveform_dset = grp.require_dataset('waveforms', shape=self.shape, dtype='f4', chunks=self._chunks(self.shape, 4), fillvalue=np.nan, track_order=True)
+            hilbert_dset = grp.require_dataset('hilbert', shape=self.shape, dtype='c8', chunks=self._chunks(self.shape, 8), fillvalue=np.complex64(np.nan), track_order=True)
+
             if apply_ungain: pass # TODO: later, get gain columns and indices/values from paramters collection mode
-            if apply_filter: 
-                self.sos = self._build_filter_sos(lower_fs_coeff, upper_fs_coeff, filter_order) if apply_filter else None
+            if not apply_filter: self.sos = None
+            elif check_filter: self.sos = self.check_filter_parameters(lower_fs_coeff, upper_fs_coeff, filter_order)
+            else: self.sos = self._build_filter_sos(lower_fs_coeff, upper_fs_coeff, filter_order)
+            if apply_filter:
                 metadata.update({"lower_fs_coeff": lower_fs_coeff, "upper_fs_coeff": upper_fs_coeff, "filter_order": filter_order})
             
             waveform_dset.attrs.update(metadata)
@@ -542,15 +1087,23 @@ class AcousticDatabase:
             for idx in tqdm(idxs, desc="Writing preprocessed data", total=math.prod(self.shape[:-1])):
                 data = h5['raw_data']['waveforms'][*idx]
                 # if apply_ungain: waveform = self._undo_gain(waveform, gain, offset)
-                try: data = sosfiltfilt(self.sos, data)
-                except: continue
+                if self.sos is not None: data = sosfiltfilt(self.sos, data)
 
                 waveform_dset[*idx] = data
                 hilbert_dset[*idx] = self._hilbert(data)
 
-    def write_preprocessed_data(self):
-        """Write preprocessed data to the HDF5 file. Calls setup and fill functions with specific indexer."""
-        raise NotImplementedError
+    def write_preprocessed_data(self, **kwargs):
+        '''Write preprocessed data to the HDF5 file.
+
+        Parameters
+        ----------
+        **kwargs
+            Parameters passed to :meth:`setup_preprocessed_data`. See that
+            method for the available preprocessing options.
+        '''
+        self.setup_preprocessed_data(**kwargs)
+        self.fill_preprocessed_data(self.index_generator())
+        print('\tFinished')
     
     # -------------------------------------------------------------------------
     # Alignment - TODO: is it better to implement as phase shift in fft instead?
@@ -571,7 +1124,7 @@ class AcousticDatabase:
         np.ndarray
             The mean rollback values for each waveform profile.
         '''
-        mean_profile = waveform.mean(axis=tuple(i for i in range(1,len(waveform.shape)-1)))
+        mean_profile = np.nanmean(waveform, axis=tuple(i for i in range(1,len(waveform.shape)-1)))
         peak_distances = np.array([ find_peaks(profile, height=0.25*profile.max())[0][0] for profile in mean_profile ])
         rollback = peak_distances-min(peak_distances)
         return rollback
@@ -596,12 +1149,12 @@ class AcousticDatabase:
             grp = h5.require_group('first_break_aligned')
             
             new_shape = self.shape[:-1] + (self.shape[-1]-max_,)
-            dset = grp.require_dataset('waveforms', shape=new_shape, dtype='f4', track_order=True)
+            dset = grp.require_dataset('waveforms', shape=new_shape, dtype='f4', chunks=self._chunks(new_shape, 4), fillvalue=np.nan, track_order=True)
             dset.attrs['from_group'] = str(h5[from_group])
             dset.attrs['rollbacks'] = rollbacks
             dset.attrs['time_array'] = self.parameters['time_array'][:-max_]
             
-            hilbert = grp.require_dataset('hilbert', shape=new_shape, dtype='c8', track_order=True)
+            hilbert = grp.require_dataset('hilbert', shape=new_shape, dtype='c8', chunks=self._chunks(new_shape, 8), fillvalue=np.complex64(np.nan), track_order=True)
             hilbert.attrs['from_group'] = str(h5[from_group])
             hilbert.attrs['rollbacks'] = rollbacks
             hilbert.attrs['time_array'] = self.parameters['time_array'][:-max_]
@@ -625,22 +1178,36 @@ class AcousticDatabase:
             for idx in tqdm(idxs, desc="Aligning first break", total=math.prod(self.shape[:-1])):
                     waveform_dset[*idx] = waveform_dset_unrolled[*idx,rollbacks[idx[0]]:new_shape[-1]+rollbacks[idx[0]]]
                     hilbert_dset[*idx] = hilbert_dset_unrolled[*idx,rollbacks[idx[0]]:new_shape[-1]+rollbacks[idx[0]]]
-    
+
+    def write_first_break_aligned_data(self, **kwargs):
+        """Align the first break of the waveforms in the dataset and write to the HDF5 file.
+
+        Parameters
+        ----------
+        **kwargs
+            Parameters passed to :meth:`setup_first_break`. See that
+            method for the available alignment options.
+        """
+        self.setup_first_break_aligned_data(**kwargs)
+        self.fill_first_break_aligned_data(self.index_generator(), **kwargs)
+        print('\tFinished')
+
     # -------------------------------------------------------------------------
     # Basic Analysis
     # -------------------------------------------------------------------------
     
     @staticmethod
     def _tof_idx(hilbert, threshold_fraction=0.1, crop=None):
-        '''
-        Calculate the time of flight based on the hilbert envelope of the waveform and a threshold fraction of the max.
-        
+        '''Calculate the time of flight based on the hilbert envelope of the waveform and a threshold fraction of the max.
+
         Parameters:
         -----------
         hilbert: np.ndarray
             The 1D analytic signal (Hilbert transform) of the waveform.
         threshold_fraction: float
             The fraction of the maximum value to use as the threshold for detecting the peak.
+        crop : tuple[int, int] | None
+            The start and end indices for cropping the hilbert signal before thresholding, by default None.
 
         Returns:
         --------
@@ -653,15 +1220,14 @@ class AcousticDatabase:
         return int(np.argmax(hilbert > threshold_))
       
     def setup_tof_data(self, from_group='preprocessed_data', threshold_fraction=0.1, crop=None):
-        '''
-        Set up the group storing waveforms aligned by first breakfor the dataset.
-        
+        '''Set up the time of flight (ToF) dataset 'tof' in `from_group`, with shape ``(W, R, *inner)``.
+
         Parameters
         ----------
         from_group : str
-            The name of the group from which to read the waveforms to align.
-        threshold : float
-            The fraction of the maximum value to use as the threshold for detecting the peak.
+            The name of the group from which to read the hilbert envelopes.
+        threshold_fraction : float
+            The fraction of the maximum value to use as the threshold for detecting the first break, by default 0.1.
         crop : tuple
             The start and end indices for cropping the hilbert signal before calculating the time of flight.
         '''
@@ -674,15 +1240,17 @@ class AcousticDatabase:
             if crop: dset.attrs['crop'] = crop
             
     def fill_tof_data(self, idxs: Iterator[tuple], from_group='preprocessed_data', crop=None) -> None:
-        """Align the first break of the waveforms in the dataset and write to new dataset
+        """Calculate the time of flight (first time the hilbert envelope crosses the threshold) and write it to 'tof'.
 
         Parameters
         ----------
         idxs : Iterator[tuple]
             An iterator of tuples containing indices to span all but first and last axis.
         from_group : str
-            The name of the group from which to read the waveforms to align.
-        """          
+            The name of the group from which to read the hilbert envelopes.
+        crop : tuple
+            The start and end indices for cropping the hilbert signal before calculating the time of flight.
+        """
         with self.open_h5() as h5:
             threshold_fraction = h5[from_group]['tof'].attrs['threshold_fraction']
             hilbert = h5[from_group]['hilbert']
@@ -693,9 +1261,21 @@ class AcousticDatabase:
                 tof_idx = self._tof_idx(hilbert[*idx], threshold_fraction=threshold_fraction, crop=crop)
                 tof_dset[*idx] = time_array[tof_idx]
     
-    def write_tof_data(self):
-        """Write time of flight data to the HDF5 file. Calls setup and fill functions with specific indexer."""
-        raise NotImplementedError
+    def write_tof_data(self, from_group='preprocessed_data', threshold_fraction=0.1, crop=None):
+        """Write time of flight data to the HDF5 file. Calls setup and fill functions with specific indexer.
+
+        Parameters
+        ----------
+        from_group : str, optional
+            The name of the group from which to read the hilbert envelopes, by default 'preprocessed_data'.
+        threshold_fraction : float, optional
+            The fraction of the maximum value to use as the threshold for detecting the first break, by default 0.1.
+        crop : tuple[int, int] | None, optional
+            The start and end indices for cropping the hilbert signal before calculating the time of flight.
+        """
+        self.setup_tof_data(from_group=from_group, threshold_fraction=threshold_fraction, crop=crop)
+        self.fill_tof_data(self.index_generator(), from_group=from_group, crop=crop)
+        print('\tFinished')
            
     @staticmethod
     def _amplitude(hilbert, crop=None):
@@ -719,13 +1299,12 @@ class AcousticDatabase:
             return (hilbert.max())
              
     def setup_amplitude_data(self, from_group='preprocessed_data', crop=None):
-        '''
-        Set up the group storing waveforms aligned by first breakfor the dataset.
-        
+        '''Set up the amplitude dataset 'amplitude' in `from_group`, with shape ``(W, R, *inner)``.
+
         Parameters
         ----------
         from_group : str
-            The name of the group from which to read the waveforms to align.
+            The name of the group from which to read the hilbert envelopes.
         crop : tuple
             The start and end indices for cropping the hilbert signal before calculating the amplitude.
         '''
@@ -735,17 +1314,17 @@ class AcousticDatabase:
             if crop is not None: h5[from_group]['amplitude'].attrs['crop'] = crop    
             
     def fill_amplitude_data(self, idxs: Iterator[tuple], from_group='preprocessed_data', crop=None) -> None:
-        """Align the first break of the waveforms in the dataset and write to new dataset
+        """Calculate the maximum of the hilbert envelope and write it to 'amplitude'.
 
         Parameters
         ----------
         idxs : Iterator[tuple]
             An iterator of tuples containing indices to span all but first and last axis.
         from_group : str
-            The name of the group from which to read the waveforms to align.
+            The name of the group from which to read the hilbert envelopes.
         crop : tuple
             The start and end indices for cropping the hilbert signal before calculating the amplitude.
-        """          
+        """
         with self.open_h5() as h5:
             hilbert = h5[from_group]['hilbert']
             amplitude_dset = h5[from_group]['amplitude']
@@ -753,9 +1332,19 @@ class AcousticDatabase:
             for idx in tqdm(idxs, desc="Calculating Amplitude", total=math.prod(self.shape[:-1])):
                 amplitude_dset[*idx] = self._amplitude(hilbert[*idx], crop=crop)
     
-    def write_amplitude_data(self):
-        """Write amplitude data to the HDF5 file. Calls setup and fill functions with specific indexer."""
-        raise NotImplementedError         
+    def write_amplitude_data(self, from_group='preprocessed_data', crop=None):
+        """Write amplitude data to the HDF5 file. Calls setup and fill functions with specific indexer.
+
+        Parameters
+        ----------
+        from_group : str, optional
+            The name of the group from which to read the hilbert envelopes, by default 'preprocessed_data'.
+        crop : tuple[int, int] | None, optional
+            The start and end indices for cropping the hilbert signal before calculating the amplitude.
+        """
+        self.setup_amplitude_data(from_group, crop)
+        self.fill_amplitude_data(self.index_generator(), from_group, crop)
+        print('\tFinished')
 
     # -------------------------------------------------------------------------
     # Correlation Functions
@@ -763,8 +1352,7 @@ class AcousticDatabase:
     
     @staticmethod
     def _xcorr(waveform, mother_waveform, mode='same'):
-            '''
-            Calculate the cross-correlation of the waveform with the mother waveform.
+            '''Calculate the cross-correlation of the waveform with the mother waveform.
 
             Parameters:
             -----------
@@ -772,6 +1360,8 @@ class AcousticDatabase:
                 The 1D waveform to calculate the cross-correlation of.
             mother_waveform: np.ndarray
                 The 1D mother waveform to cross-correlate with.
+            mode : str
+                The mode passed to scipy.signal.correlate ('full', 'valid' or 'same'), by default 'same'.
 
             Returns:
             --------
@@ -781,21 +1371,27 @@ class AcousticDatabase:
             return correlate(waveform, mother_waveform, mode=mode)
             
     def _setup_mother_waveform(self, mother_db_path, thresh=0.1, butterworth_filter=True, **kwargs):
-        """Set up the mother waveform for cross-correlation.
-        
-        Parameters:
-        -----------
-        mother_db_path: str
+        """Load the mother waveform for cross-correlation and crop it around its main pulse.
+
+        The first waveform (row 0, first waveform column) of the SQLite file is used. The crop is
+        ``(2*first - peak, 2*last - peak)``, where first/last are the first/last samples where the hilbert envelope
+        exceeds `thresh` times its maximum, and peak is the index of the maximum.
+
+        Parameters
+        ----------
+        mother_db_path : str
             The path to the SQLite database containing the mother waveform.
-        thresh: float
-            The threshold for cropping the mother waveform based on the hilbert envelope.
-        disp: bool
-            Whether to display the mother waveform and its hilbert envelope.
-            
-        Returns:
-        --------
+        thresh : float, optional
+            The threshold for cropping the mother waveform based on the hilbert envelope, by default 0.1.
+        butterworth_filter : bool, optional
+            Whether to apply a 3rd order Butterworth band-pass filter (f_s/250 to f_s/5) first, by default True.
+        **kwargs
+            Unused.
+
+        Returns
+        -------
         tuple
-            A tuple containing the cropped time array, cropped waveform, and transducer frequency (MHz).
+            The cropped waveform, the cropped time array, and the transducer frequency (MHz).
         """
         mother_db = AcousticSQlite(mother_db_path)
         mother_waveform = mother_db.fetch_waveform(waveform=mother_db.waveform_columns[0], row=0)
@@ -814,22 +1410,21 @@ class AcousticDatabase:
         return mother_waveform[crop[0]:crop[1]], mother_time_array[crop[0]:crop[1]], mother_db.parameters['transducerFrequency']
             
     def _interp_mother_waveform(self, time_array, mother_waveform, mother_time_array):
-        '''
-        Interpolate the mother waveform to match the time array of the dataset. The starting times are matched
+        '''Interpolate the mother waveform to match the time step of the dataset. The starting times are matched.
 
-        Parameters:
-        -----------
-        time_array: np.ndarray
-            ...
-        mother_waveform: np.ndarray
+        Parameters
+        ----------
+        time_array : np.ndarray
+            The time array of the dataset waveforms. Only the first value and the time step are used.
+        mother_waveform : np.ndarray
             The 1D mother waveform to interpolate.
-        mother_time_array: np.ndarray
-            ...
-            
-        Returns:
-        --------
+        mother_time_array : np.ndarray
+            The time array of the mother waveform. Modified in place (shifted to start at time_array[0]).
+
+        Returns
+        -------
         (np.ndarray, np.ndarray)
-            The interpolated mother waveform and its corresponding time array.
+            The interpolated mother waveform, normalized to a maximum absolute value of 1, and its corresponding time array.
         '''
         t_diff = mother_time_array[0]-time_array[0] # so interpolated and true data start at the same time. TODO: phase effect?
         mother_time_array-=t_diff
@@ -839,26 +1434,27 @@ class AcousticDatabase:
         return new_waveform/np.max(np.abs(new_waveform)), new_time_array
             
     def setup_xcorrelation_data(self, mother_db_path, from_group='preprocessed_data', mode='same', thresh=0.1, **kwargs):
-        '''
-        Set up the group storing waveforms aligned by first breakfor the dataset.
-        
+        '''Set up the cross-correlation dataset 'x_corr' in `from_group`, and store the mother waveform as its attributes.
+
+        Attributes written: 'mode', 'mother_waveform', 'mother_time_array', 'mother_frequency', 'lags'.
+
         Parameters
         ----------
+        mother_db_path : str
+            The path to the SQLite database containing the mother waveform (see `_setup_mother_waveform`).
         from_group : str
-            The name of the group from which to read the waveforms to align.
-        mother_waveform : np.ndarray
-            The mother waveform to use for cross-correlation.
-        mother_time_array : np.ndarray
-            The time array of the mother waveform.
+            The name of the group from which to read the waveforms to correlate.
         mode : str
             The mode to use for the cross-correlation calculation.
-        crop : tuple
-            The start and end indices for cropping the hilbert signal before calculating the amplitude.
+        thresh : float, optional
+            The threshold for cropping the mother waveform based on its hilbert envelope, by default 0.1.
+        **kwargs
+            Passed to `_setup_mother_waveform`.
         '''
         mother_waveform, mother_time_array, mother_frequency = self._setup_mother_waveform(mother_db_path, thresh, **kwargs)
         with self.open_h5() as h5:
             waveform, hilbert = self.get_check_group(h5, from_group)
-            x_corr = h5[from_group].require_dataset('x_corr', shape=hilbert.shape, dtype='f4', track_order=True)
+            x_corr = h5[from_group].require_dataset('x_corr', shape=hilbert.shape, dtype='f4', chunks=self._chunks(hilbert.shape, 4), track_order=True)
             
             lags = correlation_lags(waveform.shape[-1], mother_waveform.shape[-1], mode=mode)
             x_corr.attrs['mode'] = mode
@@ -867,19 +1463,17 @@ class AcousticDatabase:
             x_corr.attrs['lags'] = lags
 
     def fill_xcorrelation_data(self, idxs: Iterator[tuple], from_group='preprocessed_data', mode='same') -> None:
-        """Align the first break of the waveforms in the dataset and write to new dataset
+        """Cross-correlate each waveform with the mother waveform and write it to 'x_corr'.
 
         Parameters
         ----------
         idxs : Iterator[tuple]
             An iterator of tuples containing indices to span all but first and last axis.
         from_group : str
-            The name of the group from which to read the waveforms to align.
+            The name of the group from which to read the waveforms to correlate.
         mode : str
             The mode to use for the cross-correlation calculation.
-        crop : tuple
-            The start and end indices for cropping the hilbert signal before calculating the amplitude.
-        """          
+        """
         with self.open_h5() as h5:
             waveforms = h5[from_group]['waveforms']
             mother_waveform = h5[from_group]['x_corr'].attrs['mother_waveform']
@@ -887,9 +1481,21 @@ class AcousticDatabase:
             for idx in tqdm(idxs, desc= "Calculating Cross-correlation", total=math.prod(self.shape[:-1])):
                 h5[from_group]['x_corr'][*idx] = self._xcorr(waveforms[*idx], mother_waveform, mode=mode)
     
-    def write_xcorrelation_data(self, mother_db_path: str, mode: str = 'same', thresh: float = 0.1, **kwargs):
-        """Write amplitude data to the HDF5 file. Calls setup and fill functions with specific indexer."""
-        raise NotImplementedError         
+    def write_xcorrelation_data(self, mother_db_path: str, from_group='preprocessed_data', mode='same'):
+        """Write cross-correlation data to the HDF5 file. Calls setup and fill functions with specific indexer.
+
+        Parameters
+        ----------
+        mother_db_path : str
+            The path to the SQLite database containing the mother waveform.
+        from_group : str, optional
+            The name of the group from which to read the waveforms to correlate, by default 'preprocessed_data'.
+        mode : str, optional
+            The mode to use for the cross-correlation calculation, by default 'same'.
+        """
+        self.setup_xcorrelation_data(mother_db_path, from_group, mode)
+        self.fill_xcorrelation_data(self.index_generator(), from_group, mode)
+        print('\tFinished')
 
     # -------------------------------------------------------------------------
     # Frequency Domain
@@ -897,27 +1503,74 @@ class AcousticDatabase:
     
     @staticmethod
     def _fft(waveform): 
-        '''O(B · N log N)'''
+        '''Real FFT along the last axis. O(B · N log N)
+
+        Parameters
+        ----------
+        waveform : np.ndarray
+            The waveform(s), time on the last axis.
+
+        Returns
+        -------
+        np.ndarray
+            The complex one-sided spectrum.
+        '''
         return np.fft.rfft(waveform) 
     
     @staticmethod
     def _abs(fft_): 
-        '''O(B · M)'''
+        '''Magnitude of the FFT. O(B · M)
+
+        Parameters
+        ----------
+        fft_ : np.ndarray
+            The complex spectrum.
+
+        Returns
+        -------
+        np.ndarray
+            The magnitude of the spectrum.
+        '''
         return np.abs(fft_) # O(B · M)
 
     @staticmethod
     def _angle(fft_): 
-        '''O(B · M)'''
+        '''Phase of the FFT in radians (wrapped to [-pi, pi]). O(B · M)
+
+        Parameters
+        ----------
+        fft_ : np.ndarray
+            The complex spectrum.
+
+        Returns
+        -------
+        np.ndarray
+            The phase of the spectrum.
+        '''
         return np.angle(fft_)
 
     @staticmethod
     def _phase_delay(phase_, freq): 
-        '''O(B · M)'''
+        '''Phase divided by frequency. O(B · M)
+
+        Parameters
+        ----------
+        phase_ : np.ndarray
+            The phase of the FFT (radians).
+        freq : np.ndarray
+            The frequencies corresponding to the FFT.
+
+        Returns
+        -------
+        np.ndarray
+            phase_ / freq. #TODO: fill documentation (the phase delay is usually -phase / ``(2*pi*freq)``, check the sign and the 2*pi)
+        '''
         return phase_ / freq
 
     @staticmethod
     def _group_delay(phase_, freq): 
         '''O(B · M)
+
         Parameters
         ----------
         phase_ : np.ndarray
@@ -934,28 +1587,40 @@ class AcousticDatabase:
     
     @staticmethod
     def _ifft(fft_):
-        '''O(B · N log N)'''
+        '''Inverse real FFT along the last axis. O(B · N log N)
+
+        Parameters
+        ----------
+        fft_ : np.ndarray
+            The complex one-sided spectrum.
+
+        Returns
+        -------
+        np.ndarray
+            The real waveform(s).
+        '''
         return np.fft.irfft(fft_)
     
     def setup_fft_data(self, from_group='preprocessed_data', window=np.hanning):
-        '''
-        Set up the group and dataset storing waveforms in the frequency domain for the dataset.
+        '''Set up the dataset 'fft_data' storing waveforms in the frequency domain, with attributes 'freq_array' and 'window'.
 
         Parameters
         ----------
         from_group : str
             The name of the group from which to read the waveforms to transform.
+        window : callable | None
+            Window function (e.g. np.hanning), called with the number of samples. Only its name is stored here.
         '''
         with self.open_h5() as h5:
             from_waveform, _ = self.get_check_group(h5, from_group)
-            dset = h5[from_group].require_dataset('fft_data', shape=from_waveform.shape[:-1] + (from_waveform.shape[-1]//2+1,), dtype='c8', track_order=True)
+            fft_shape = from_waveform.shape[:-1] + (from_waveform.shape[-1]//2+1,)
+            dset = h5[from_group].require_dataset('fft_data', shape=fft_shape, dtype='c8', chunks=self._chunks(fft_shape, 8), track_order=True)
             
             dset.attrs['freq_array'] = np.fft.rfftfreq(from_waveform.shape[-1], d=self.parameters['dt']['value'])
             dset.attrs['window'] = window.__name__ if window is not None else None
             
     def fill_fft_data(self, idxs: Iterator[tuple], from_group='preprocessed_data', window=np.hanning) -> None:
-        '''
-        Set up the group storing waveforms in the frequency domain for the dataset.
+        '''Compute the (windowed) real FFT of each waveform and write it to 'fft_data'.
 
         Parameters
         ----------
@@ -963,6 +1628,8 @@ class AcousticDatabase:
             An iterator of tuples containing indices to span all but first and last axis.
         from_group : str
             The name of the group from which to read the waveforms to transform.
+        window : callable | None
+            Window function applied before the FFT, by default np.hanning. None for no window.
         '''
         with self.open_h5() as h5:
             from_waveform, _ = self.get_check_group(h5, from_group)
@@ -976,22 +1643,38 @@ class AcousticDatabase:
                 for idx in tqdm(idxs, desc="Computing FFT", total=math.prod(self.shape[:-1])):
                     fft_dset[*idx] = self._fft(from_waveform[*idx])
          
-    def write_fft_data(self, from_group='preprocessed_data', window=np.hanning):
-        """Write FFT data to the HDF5 file. Calls setup and fill functions with specific indexer."""
-        raise NotImplementedError
+    def write_fft_data(self, from_group='preprocessed_data', window=np.hanning, **kwargs): 
+        '''Write FFT data to the HDF5 file. Calls setup and fill functions with specific indexer.
+
+        Parameters
+        ----------
+        from_group : str
+            The name of the group from which to read the waveforms to transform.
+        window : callable | None
+            Window function applied before the FFT, by default np.hanning.
+        '''
+        self.setup_fft_data(from_group=from_group, window=window, **kwargs)
+        self.fill_fft_data(self.index_generator(), from_group=from_group, window=window, **kwargs)
+        print('\tFinished')
                 
     def get_fft_data(self, idx, h5, from_group='preprocessed_data'):
         '''Get the values as the full spectrum, not just real portion
-        
+
+        #TODO: fill documentation (reads h5[from_group]['fft_data']['calculations'], which is not written by `setup_fft_data`)
+
         Parameters
         ----------
         idx : tuple
             The index of the FFT data to retrieve.
+        h5 : h5py.File
+            The open HDF5 file.
+        from_group : str, optional
+            The group containing 'fft_data', by default 'preprocessed_data'.
 
         Returns
         -------
         np.ndarray
-            The FFT data for the given index.
+            The FFT data for the given index, or None if the dataset is missing.
         '''
         try: 
             return np.stack( [ h5[from_group]['fft_data'][*idx][...,::-1], h5[from_group]['fft_data']['calculations'][*idx]] )
@@ -999,17 +1682,23 @@ class AcousticDatabase:
             print(e, 'Run setup_fft_data first'); return None
             
     def get_fft_frequencies(self, idx, h5, from_group='preprocessed_data'):
-        '''Get the values as the full spectrum, not just real portion
-        
+        '''Get the frequencies of the full spectrum, not just real portion
+
+        #TODO: fill documentation (reads h5[from_group]['fft_data']['calculations'], which is not written by `setup_fft_data`)
+
         Parameters
         ----------
         idx : tuple
             The index of the FFT data to retrieve.
+        h5 : h5py.File
+            The open HDF5 file.
+        from_group : str, optional
+            The group containing 'fft_data', by default 'preprocessed_data'.
 
         Returns
         -------
         np.ndarray
-            The FFT data for the given index.
+            The frequencies for the given index, or None if the dataset is missing.
         '''
         try: 
             return np.stack( [ h5[from_group]['fft_data'].attrs['freq_array'][...,::-1], h5[from_group]['fft_data']['calculations'][*idx].attrs['freq_array'] ] )
@@ -1023,13 +1712,41 @@ class AcousticDatabase:
     # Complex Morlet CWT - Time-dependent amplitude and phase changes
     def morlet_fwhm_info(self, wavelet_name, transducer_frequency):
         """FWHM of a PyWavelets complex Morlet ('cmorB-C') scaled to transducer_frequency.
-        Prints and returns widths of the amplitude envelope (not power).
+        Prints the width of the amplitude envelope (not power).
+
+        Parameters
+        ----------
+        wavelet_name : str
+            The PyWavelets complex Morlet name 'cmorB-C', with bandwidth B and center frequency C.
+        transducer_frequency : float
+            The frequency the wavelet is scaled to (Hz).
         """
         B, C = map(float, wavelet_name.removeprefix('cmor').split('-'))
         time_fwhm = 2 * np.sqrt(B * np.log(2)) * C / transducer_frequency
         print(wavelet_name, f"at {transducer_frequency:.2f} MHz, width at fwhm: {time_fwhm * 1e6:.2f} us")
 
     def check_wavelet_parameters(self, wavelet_name, n_scales, sampling_period, samples):
+        '''Compute the CWT scales, print the wavelet widths, and ask the user to confirm before continuing.
+
+        The frequencies of interest are `n_scales` log-spaced frequencies from 1/5 to 10 times the transducer frequency.
+        Exits the interpreter (sys.exit) if the user does not answer 'y'.
+
+        Parameters
+        ----------
+        wavelet_name : str
+            The PyWavelets wavelet name, e.g. 'cmor0.5-1.0'.
+        n_scales : int
+            The number of scales (frequencies).
+        sampling_period : float
+            The time between samples, in the same time unit as 1/frequency (s).
+        samples : int
+            The number of samples per waveform.
+
+        Returns
+        -------
+        tuple[np.ndarray, np.ndarray]
+            The scales and the corresponding frequencies of interest (Hz).
+        '''
         transducer_frequency = self.parameters['transducerFrequency']['value']*1e6
         freqs_of_interest = np.geomspace(transducer_frequency/5, transducer_frequency*10, num=n_scales) #  in Hz
         scales = pywt.central_frequency( wavelet_name)/ sampling_period/ freqs_of_interest # scale = f_c * fs / f_target
@@ -1075,40 +1792,43 @@ class AcousticDatabase:
         return scale_indices, time_indices
     
     def setup_cwt_data(self, from_group='preprocessed_data', wavelet_name='cmor0.5-1.0', n_scales=100, **kwargs):
-        '''
-        Set up the group storing waveforms aligned by first breakfor the dataset.
-        
+        '''Set up the continuous wavelet transform dataset 'cwt' in `from_group`, with shape ``(W, R, *inner, n_scales, T)``.
+
+        Attributes written: 'wavelet_name', 'freqs_of_interest', 'scales'. Asks for confirmation (see `check_wavelet_parameters`).
+
         Parameters
         ----------
         from_group : str
-            The name of the group from which to read the waveforms to align.
-        wavelet : str
-            The pywt wavelet to use for the continuous wavelet transform.
+            The name of the group from which to read the waveforms to transform.
+        wavelet_name : str
+            The pywt wavelet to use for the continuous wavelet transform, by default 'cmor0.5-1.0'.
+        n_scales : int
+            The number of scales (frequencies), by default 100.
+        **kwargs
+            Unused.
         '''
         sampling_period = self.parameters['dt']['value']
         with self.open_h5() as h5:
             waveform, _ = self.get_check_group(h5, from_group)
             scales, freqs_of_interest = self.check_wavelet_parameters(wavelet_name, n_scales, sampling_period, waveform.shape[-1])
-            cwt_dset = h5[from_group].require_dataset('cwt', shape=waveform.shape[:-1]+(n_scales, waveform.shape[-1]), dtype='c8', track_order=True)
+            cwt_shape = waveform.shape[:-1]+(n_scales, waveform.shape[-1])
+            cwt_chunks = self._chunks(cwt_shape, 8, middle=(1,)*(len(cwt_shape)-3) + (n_scales,)) # one scalogram per position, split along time
+            cwt_dset = h5[from_group].require_dataset('cwt', shape=cwt_shape, dtype='c8', chunks=cwt_chunks, track_order=True)
 
             cwt_dset.attrs['wavelet_name'] = wavelet_name
             cwt_dset.attrs['freqs_of_interest'] = freqs_of_interest
             cwt_dset.attrs['scales'] = scales
 
     def fill_cwt_data(self, idxs: Iterator[tuple], from_group='preprocessed_data') -> None:
-        """Align the first break of the waveforms in the dataset and write to new dataset
+        """Compute the continuous wavelet transform of each waveform and write it to 'cwt'.
 
         Parameters
         ----------
         idxs : Iterator[tuple]
             An iterator of tuples containing indices to span all but first and last axis.
         from_group : str
-            The name of the group from which to read the waveforms to align.
-        mode : str
-            The mode to use for the cross-correlation calculation.
-        crop : tuple
-            The start and end indices for cropping the hilbert signal before calculating the amplitude.
-        """          
+            The name of the group from which to read the waveforms to transform.
+        """
         with self.open_h5() as h5:
             waveforms = h5[from_group]['waveforms']
             cwt_dset =  h5[from_group]['cwt']
@@ -1119,83 +1839,348 @@ class AcousticDatabase:
             for idx in tqdm(idxs, desc= "Calculating CWT", total=math.prod(self.shape[:-1])):
                cwt_dset[*idx],_ = pywt.cwt(waveforms[*idx], scales, wavelet, sampling_period=sampling_period, method='fft')
     
-    def write_cwt_data(self):
-            """Write amplitude data to the HDF5 file. Calls setup and fill functions with specific indexer."""
-            raise NotImplementedError         
+    def write_cwt_data(self, from_group='preprocessed_data', wavelet_name='cmor0.5-1.0', n_scales=100,):
+        """Write continuous wavelet transform data to the HDF5 file. Calls setup and fill functions with specific indexer.
+
+        Parameters
+        ----------
+        from_group : str, optional
+            The name of the group from which to read the waveforms, by default 'preprocessed_data'.
+        wavelet_name : str, optional
+            The pywt wavelet to use, by default 'cmor0.5-1.0'.
+        n_scales : int, optional
+            The number of scales (frequencies), by default 100.
+        """
+        self.setup_cwt_data(from_group, wavelet_name, n_scales)
+        self.fill_cwt_data(self.index_generator(), from_group,)
+        print('\tFinished')
     
     # Cross-wavelet transform,  Wavelet coherence?
     
     
     # -------------------------------------------------------------------------
+    # Plot helpers: shared formatting and derived quantities
+    # -------------------------------------------------------------------------
+
+    LINESTYLES = ('-', '--', ':', '-.') # cycled per SQLite file when several files share a plot
+
+    @staticmethod
+    def _stacked_axes(n_panels: int, width: float = 6, height: float = 2) -> tuple[plt.Figure, np.ndarray]:
+        '''Figure with `n_panels` axes stacked vertically.
+
+        Parameters
+        ----------
+        n_panels : int
+            The number of axes.
+        width : float, optional
+            The figure width in inches, by default 6.
+        height : float, optional
+            The height of each panel in inches, by default 2.
+
+        Returns
+        -------
+        tuple[plt.Figure, np.ndarray]
+            The figure and the 1D array of axes.
+        '''
+        fig, ax = plt.subplots(n_panels, 1, figsize=(width, height*n_panels), squeeze=False)
+        return fig, ax[:, 0]
+
+    def _plot_channels(self, ax, x: np.ndarray, lines: np.ndarray, xlabel: str, ylabel: str, vline: float | None = None,
+                       labels: list[str] | None = None, **kwargs):
+        '''Plot every channel as a line on one axes. Channel i always uses color 'C{i}', so colors match across panels.
+
+        Parameters
+        ----------
+        ax : plt.Axes
+            The axes to plot on.
+        x : np.ndarray
+            The x values, shape (n,).
+        lines : np.ndarray
+            One line per channel, shape (W, n).
+        xlabel, ylabel : str
+            The axis labels.
+        vline : float | None, optional
+            Draw a dashed red vertical line at this x, e.g. the selected sample, by default None.
+        labels : list[str] | None, optional
+            The legend label of each channel, by default the waveform labels.
+        **kwargs
+            Passed to `ax.plot`, e.g. linestyle.
+        '''
+        labels = self.parameters['waveform_labels'] if labels is None else labels
+        for i, (line, label) in enumerate(zip(lines, labels)): ax.plot(x, line, color=f'C{i}', label=label, **kwargs)
+        if vline is not None: ax.axvline(x=vline, color='r', linestyle='--', linewidth=1)
+        ax.set_xlabel(xlabel)
+        ax.set_ylabel(ylabel)
+
+    @staticmethod
+    def _legend_below(ax, ncol: int = 2):
+        '''Place the legend centred below the axes.'''
+        ax.legend(loc='upper center', bbox_to_anchor=(0.5, -0.5), ncol=ncol, borderaxespad=0.)
+
+    @staticmethod
+    def _show(fig, title: str | None = None, bottom: float = 0.0):
+        '''Set the figure title, tighten the layout and show the figure.
+
+        Parameters
+        ----------
+        fig : plt.Figure
+            The figure.
+        title : str | None, optional
+            The figure title, by default None.
+        bottom : float, optional
+            Fraction of the figure height kept free at the bottom, e.g. for a figure legend, by default 0.
+        '''
+        if title: fig.suptitle(title)
+        fig.tight_layout(rect=(0, bottom, 1, 1))
+        fig.show()
+
+    @staticmethod
+    def _figure_legend(fig, handles: list, ncol: int = 2) -> float:
+        '''Place one legend centred below all axes of the figure.
+
+        Parameters
+        ----------
+        fig : plt.Figure
+            The figure.
+        handles : list
+            The legend handles.
+        ncol : int, optional
+            The number of legend columns, by default 2.
+
+        Returns
+        -------
+        float
+            Fraction of the figure height the legend needs, pass as `bottom` to `_show`.
+        '''
+        fig.legend(handles=handles, loc='lower center', ncol=ncol, fontsize='small', frameon=False)
+        n_rows = math.ceil(len(handles)/ncol)
+        return (0.2 + 0.18*n_rows)/fig.get_figheight() # ~0.18 in per row at 'small' font, plus margin
+
+    def _derived(self, z: np.ndarray, quantity: str, x: np.ndarray, unwrap: bool = False) -> np.ndarray:
+        '''Quantity derived from (complex) data along its last axis.
+
+        Parameters
+        ----------
+        z : np.ndarray
+            The data, e.g. hilbert (analytic signal) or fft_data. Last axis is time or frequency.
+        quantity : str
+            'value'       : z as it is (e.g. real waveforms)
+            'amplitude'   : abs(z)
+            'phase'       : angle(z), unwrapped along the last axis if `unwrap`
+            'frequency'   : instantaneous frequency d(unwrapped phase)/d(2 pi x). MHz for x in us
+            'group_delay' : group delay -d(unwrapped phase)/d(2 pi x), see `_group_delay`. us for x in MHz
+        x : np.ndarray
+            The last-axis coordinates, shape (n,).
+        unwrap : bool, optional
+            Unwrap the phase, by default False. Only used by 'phase'.
+
+        Returns
+        -------
+        np.ndarray
+            The quantity, same shape as z.
+        '''
+        if quantity == 'value': return z
+        if quantity == 'amplitude': return self._abs(z)
+        phase = self._angle(z)
+        if quantity == 'phase' and not unwrap: return phase
+        phase = phase.astype('f8') # unwrapped phase grows to ~1e3 rad, float32 would lose ~1e-4 rad
+        if quantity == 'phase': return np.unwrap(phase, axis=-1)
+        x = np.asarray(x, dtype='f8')
+        if quantity == 'frequency': return np.gradient(np.unwrap(phase, axis=-1), 2*np.pi*x, axis=-1)
+        if quantity == 'group_delay': return self._group_delay(phase, x)
+        raise ValueError(f"Unknown quantity '{quantity}'")
+
+    def _read_derived(self, dset: h5py.Dataset, idx: tuple, quantity: str, x: np.ndarray, k: int | None = None,
+                      unwrap: bool = False) -> np.ndarray:
+        '''Read only the part of a dataset needed for `_derived`, for every channel.
+        With k, only the samples around k are read: k for 'value'/'amplitude'/'phase', k-1..k+1 for the gradients
+        (central difference, identical to the full-trace gradient), and 0..k for the unwrapped phase.
+
+        Parameters
+        ----------
+        dset : h5py.Dataset
+            The dataset, shape (W, *middle, n).
+        idx : tuple
+            Index into the middle axes, e.g. (25,) for one sweep point, (slice(None),) for all sweep points,
+            (x, z) for one scan position, (Ellipsis,) for every position.
+        quantity : str
+            See `_derived`.
+        x : np.ndarray
+            The last-axis coordinates, shape (n,).
+        k : int | None, optional
+            The sample of the last axis. By default None, the whole last axis.
+        unwrap : bool, optional
+            Unwrap the phase, by default False.
+
+        Returns
+        -------
+        np.ndarray
+            Shape (W, *idx-selected, n) without k, (W, *idx-selected) with k.
+        '''
+        if k is None: return self._derived(dset[(slice(None), *idx)], quantity, x, unwrap)
+        lo, hi = k, k + 1
+        if quantity in ('frequency', 'group_delay'): lo, hi = k - 1, k + 2
+        elif quantity == 'phase' and unwrap: lo = 0
+        lo, hi = max(lo, 0), min(hi, dset.shape[-1])
+        z = dset[(slice(None), *idx, slice(lo, hi))]
+        return self._derived(z, quantity, x[lo:hi], unwrap)[..., k - lo]
+
+    def _view_line(self, idx: tuple, quantity: str, ylabel: str, what: str, from_group: str = 'preprocessed_data',
+                   from_dataset: str = 'hilbert', unwrap: bool = False):
+        '''Line plot of `quantity` against time at one index, every channel on one axes.
+
+        Parameters
+        ----------
+        idx : tuple
+            Index of the middle axes (excludes the channel and time axes), e.g. (s,) for a sweep or (x, z) for a scan.
+        quantity : str
+            See `_derived`.
+        ylabel : str
+            The y axis label.
+        what : str
+            Description of the quantity for the title, e.g. 'inst. magnitude'.
+        from_group : str, optional
+            The group containing the dataset, by default 'preprocessed_data'.
+        from_dataset : str, optional
+            The dataset, by default 'hilbert'.
+        unwrap : bool, optional
+            Unwrap the phase, by default False.
+        '''
+        with self.open_h5('r') as h5:
+            dset = h5[from_group][from_dataset]
+            time_array = dset.attrs['time_array']/1e3 # ns -> us
+            lines = self._read_derived(dset, idx, quantity, time_array, unwrap=unwrap)
+        fig, ax = self._stacked_axes(1, height=3)
+        self._plot_channels(ax[0], time_array, lines, 'Time (us)', ylabel)
+        ax[0].legend()
+        self._show(fig, f'idx={tuple(idx)}, {what} from {from_group}')
+
+    # -------------------------------------------------------------------------
     # basic viz
     # -------------------------------------------------------------------------
 
-    def view_fft_plots(self, idx, crop=None, from_group='preprocessed', unwrap=False): #TODO: check
-        plt.clf()
+    def view_waveform(self, idx: tuple, from_group='preprocessed_data', from_dataset='waveforms'):    
+        '''Plot the waveform of every channel at one index.
+
+        Parameters
+        ----------
+        idx : tuple
+            The index of the data to view. Excludes the waveform axis.
+        from_group : str, optional
+            The group containing the dataset, by default 'preprocessed_data'.
+        from_dataset : str, optional
+            The dataset to plot, by default 'waveforms'.
+        '''
+        self._view_line(idx, 'value', 'Magnitude (mV)', from_dataset, from_group, from_dataset)
+
+    def view_instantaneous_amplitude_plot(self, idx: tuple, from_group='preprocessed_data'):
+        '''Plot the instantaneous amplitude abs(hilbert) of every channel at one index.
+
+        Parameters
+        ----------
+        idx : tuple
+            Index of the middle axes (excludes the channel and time axes), e.g. (s,) for a sweep or (x, z) for a scan.
+        from_group : str, optional
+            The group containing 'hilbert', by default 'preprocessed_data'.
+        '''
+        self._view_line(idx, 'amplitude', 'Ampl. (au)', 'inst. magnitude', from_group)
+
+    def view_instantaneous_phase_plot(self, idx: tuple, from_group='preprocessed_data', unwrap=False):
+        '''Plot the instantaneous phase angle(hilbert) of every channel at one index.
+
+        Parameters
+        ----------
+        idx : tuple
+            Index of the middle axes (excludes the channel and time axes), e.g. (s,) for a sweep or (x, z) for a scan.
+        from_group : str, optional
+            The group containing 'hilbert', by default 'preprocessed_data'.
+        unwrap : bool, optional
+            Whether to unwrap the phase, by default False.
+        '''
+        self._view_line(idx, 'phase', 'Phase (rad)', 'inst. phase', from_group, unwrap=unwrap)
+
+    def view_instantaneous_frequency_plot(self, idx: tuple, from_group='preprocessed_data'):
+        '''Plot the instantaneous frequency (gradient of the unwrapped hilbert phase) of every channel at one index.
+
+        Parameters
+        ----------
+        idx : tuple
+            Index of the middle axes (excludes the channel and time axes), e.g. (s,) for a sweep or (x, z) for a scan.
+        from_group : str, optional
+            The group containing 'hilbert', by default 'preprocessed_data'.
+        '''
+        self._view_line(idx, 'frequency', 'Inst. Freq. (MHz)', 'inst. freq.', from_group)
+
+    def view_fft_plots(self, idx, crop=None, from_group='preprocessed_data', unwrap=False): #TODO: check
+        '''Plot the waveform, FFT magnitude, phase and group delay of every channel at one index.
+
+        Parameters
+        ----------
+        idx : tuple
+            The index of the data to view. Excludes the waveform axis.
+        crop : list[int] | None, optional
+            [start, stop] frequency indices to plot, by default None (all).
+        from_group : str, optional
+            The group containing 'waveforms' and 'fft_data', by default 'preprocessed_data'.
+        unwrap : bool, optional
+            Whether to unwrap the phase, by default False.
+        '''
+        with self.open_h5('r') as h5:
+            waveforms, fft_data = h5[from_group]['waveforms'], h5[from_group]['fft_data']
+            time_array = waveforms.attrs['time_array']/1e3 # ns -> us
+            freq = fft_data.attrs['freq_array']/1e6 # Hz -> MHz
+            n_freq = fft_data.shape[-1]
+            data = waveforms[:, *idx]
+            magnitude = self._read_derived(fft_data, idx, 'amplitude', freq)/n_freq*2
+            phase = self._read_derived(fft_data, idx, 'phase', freq, unwrap=unwrap)
+            group_delay = self._read_derived(fft_data, idx, 'group_delay', freq)
+        c = slice(*(crop if crop is not None else (0, n_freq)))
+
         fig, ax = plt.subplots(2, 2, figsize=(8, 6))
         ax = ax.flatten()
-        
-        with self.open_h5() as h5:
-            if crop is None: crop = [0, len(h5[from_group]['waveforms'][0])]
-            data = h5[from_group]['waveforms'][:,*idx]
-            time_array = h5[from_group]['waveforms'].attrs['time_array']
+        self._plot_channels(ax[0], time_array, data, 'Time (us)', 'Magnitude (mV)')
+        ax[0].set_title('Original Waveform')
+        for a, y, title, ylabel in zip(ax[1:], (magnitude, phase, group_delay), ('Magnitude', 'Phase', 'Group Delay'),
+                                       ('Magnitude (normalized)', 'Phase (rad)', 'Group Delay (us)')):
+            self._plot_channels(a, freq[c], y[:, c], 'Frequency (MHz)', ylabel)
+            a.set_title(title)
+        ax[1].legend()
+        self._show(fig)
 
-            fft_data = h5[from_group]['fft_data'][:,*idx]
-            freq = h5[from_group]['fft_data'].attrs['freq_array']/1e6
-            
-            for i, dat in enumerate(fft_data):
-                
-                magnitude = self._abs(dat)/len(dat)*2
-                phase = self._angle(dat)
-                if unwrap: phase = np.unwrap(phase)
-                group_delay = self._group_delay(phase, freq)
-                
-                ax[0].plot(time_array/1e3, data[i])
-                ax[0].set_title('Original Waveform')
-                ax[0].set_xlabel('Time (us)')
-                ax[0].set_ylabel('Magnitude (mV)') 
-                               
-                ax[1].plot(freq[crop[0]:crop[1]], magnitude[crop[0]:crop[1]], label=self.parameters['waveform_labels'][i])
-                ax[1].set_title('Magnitude')
-                ax[1].set_ylabel('Magnitude (normalized)')
-                
-                ax[2].plot(freq[crop[0]:crop[1]], phase[crop[0]:crop[1]])
-                ax[2].set_title('Phase')
-                ax[2].set_ylabel('Phase (rad)')
-                
-                ax[3].plot(freq[crop[0]:crop[1]], group_delay[crop[0]:crop[1]])
-                ax[3].set_title('Group Delay')
-                ax[3].set_ylabel('Group Delay (us)')
-            
-            [a.set_xlabel('Frequency (MHz)') for a in ax[1:]]
-            ax[1].legend()
-                
-        fig.tight_layout()
-        plt.show()
+    def view_mother_waveform(self, from_group='preprocessed_data', from_dataset='x_corr'):
+        '''Plot the mother waveform stored in the attributes of the cross-correlation dataset.
 
-    def view_waveform(self, idx, from_group='preprocessed_data', from_dset='waveforms'):    
-        fig, ax = plt.subplots()
-        with self.open_h5() as h5:
-            data = h5[from_group][from_dset]
-            ax.plot(data.attrs['time_array'], data[:,*idx])
-        fig.show()
-       
-    def view_mother_waveform(self, from_group='preprocessed_data', from_dset='x_corr'):
+        Parameters
+        ----------
+        from_group : str, optional
+            The group containing the cross-correlation dataset, by default 'preprocessed_data'.
+        from_dataset : str, optional
+            The cross-correlation dataset, by default 'x_corr'.
+        '''
         fig, ax = plt.subplots(figsize=(4,3))
         with self.open_h5() as h5:
-            mother_waveform = h5[from_group][from_dset].attrs['mother_waveform']
-            mother_time_array = h5[from_group][from_dset].attrs['mother_time_array']
-            mother_frequency = h5[from_group][from_dset].attrs['mother_frequency']
+            mother_waveform = h5[from_group][from_dataset].attrs['mother_waveform']
+            mother_time_array = h5[from_group][from_dataset].attrs['mother_time_array']
+            mother_frequency = h5[from_group][from_dataset].attrs['mother_frequency']
             ax.plot(mother_time_array, mother_waveform)
             ax.set(xlabel='Time (ns)', ylabel='Voltage (mV)', title=f'Mother Waveform, {mother_frequency} MHz');
         fig.show()
 
-    def view_wavelet(self, idx, center_freq=2.25, from_group='preprocessed_data', from_dset='cwt'):
-        """
+    def view_wavelet(self, idx, center_freq=2.25, from_group='preprocessed_data', from_dataset='cwt'):
+        """Plot the CWT wavelet (real and imaginary parts) over the start of the original waveform.
+
+        Parameters
+        ----------
+        idx : tuple
+            The index of the waveform to plot. Excludes the time axis.
         center_freq : float or None
             Target center frequency of the wavelet in MHz (time axis is in us).
             If None, the wavelet is drawn at scale 1 (one sample per unit of x),
             i.e. the unscaled mother wavelet.
+        from_group : str, optional
+            The group containing 'waveforms' and the CWT dataset, by default 'preprocessed_data'.
+        from_dataset : str, optional
+            The CWT dataset, whose 'wavelet_name' attribute is used, by default 'cwt'.
         """
         fig, ax = plt.subplots(figsize=(4, 3))
         ax2 = ax.twinx()
@@ -1203,7 +2188,7 @@ class AcousticDatabase:
             orig = h5[from_group]['waveforms']
             time_array = orig.attrs['time_array'] / 1e3   # ns -> us
             dt = time_array[1] - time_array[0]            # us per sample
-            dset = h5[from_group][from_dset]
+            dset = h5[from_group][from_dataset]
             wavelet = pywt.ContinuousWavelet(dset.attrs['wavelet_name'])
             psi, x = wavelet.wavefun()   # precision sets sample count (2**precision points)
 
@@ -1232,7 +2217,7 @@ class AcousticDatabase:
         plt.tight_layout()
         plt.show()
 
-    def view_cwt_scalogram(self, idx, from_group='preprocessed_data', from_dset='cwt', annotate=True):
+    def view_cwt_scalogram(self, idx, from_group='preprocessed_data', from_dataset='cwt', annotate=True):
         """Plot a CWT scalogram for the specified dataset index.
 
         Parameters
@@ -1241,607 +2226,632 @@ class AcousticDatabase:
             The index of the CWT data to retrieve.
         from_group : str, optional
             The HDF5 group containing the waveforms and CWT data.
-        from_dset : str, optional
+        from_dataset : str, optional
             The name of the CWT dataset.
+        annotate : bool, optional
+            Whether to draw the transducer frequency as a horizontal line, by default True.
         """
         fig, ax = plt.subplots(figsize=(8, 4))
         with self.open_h5() as h5:
             time_array = h5[from_group]['waveforms'].attrs['time_array'] / 1e3   # ns -> us
-            dset = h5[from_group][from_dset]
+            dset = h5[from_group][from_dataset]
             freqs = dset.attrs['freqs_of_interest']/1e6 # Hz->MHz
             c_freq = self.parameters['transducerFrequency']['value']
             mag = np.abs(dset[*idx])
 
-            pcm = ax.pcolormesh(time_array/1e3, freqs, mag, cmap="viridis")
+            pcm = ax.pcolormesh(time_array, freqs, mag, cmap="viridis")
             fig.colorbar(pcm, ax=ax, label="Magnitude")
-            ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.2))
             ax.set_xlabel("Time (us)")
             ax.set_yscale("log")
-            ax.set_ylabel("Frequency (ΜHz)")
+            ax.set_ylabel("Frequency (MHz)")
             ax.set_title("Continuous Wavelet Transform Magnitude")
             if annotate:
                 # scale_indices, time_indices = find_scalogram_peaks()
                 ax.axhline(c_freq, color="red", linestyle="--", linewidth=1.5, label="Transducer frequency")
-            fig.tight_layout()
-
-        
-class AcousticDatabaseMultiScan(AcousticDatabase):
-    """Acoustics database subclass for 2D scan experiments (collection_index <-> X,Z coordinates).
-    """
-    def __init__(self, parent_folder: str, h5_name: str, sqlite_paths: list[str],):
-        '''
-        Parameters
-        ----------
-        sqlite_paths : list
-            A list of SQLite database file paths.
-        '''
-        super().__init__(parent_folder=parent_folder, h5_name=h5_name, sqlite_path=sqlite_paths[0])
+                ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.2))
+        self._show(fig)
 
 
-
-########################################################      
+# --------------------------------------------------------
 # Child Classes for other experiment types 
-########################################################      
+# --------------------------------------------------------
 # Naming convention:  Acoustic<ExperimentType>Database 
-# -- Specific to the type of experiment and how the data is collected. They define how to index the data and how to convert from SQLite to HDF5.
+# -- Specific to the type of experiment and how the data is collected. They describe ONE SQLite file through the hooks
+#    `block_shape` and `block_index` (and optionally `row_parameters`). The base class combines any number of files.
 # -- Have full functionality and can be used to store analysis results in the HDF5 file.
 class AcousticScanDatabase(AcousticDatabase):
     """Acoustics database subclass for 2D scan experiments (collection_index <-> X,Z coordinates).
+    
+    Each SQLite file holds one scan ('single scan', or one file per scan of a 'multi scan', named experimentBaseName_<i>).
+    Shape of the datasets::
+
+        one file          : (W, X, Z, T)        (legacy shape, R axis dropped)
+        N files (N scans) : (W, N, X, Z, T)
     """
+    ROW_COLUMNS = AcousticDatabase.ROW_COLUMNS + ('X', 'Z')
+    squeeze_single = True
+    
     def __init__(self, **kwargs):
+        '''Initialize the AcousticScanDatabase.
+
+        Parameters
+        ----------
+        **kwargs
+            Passed to `AcousticDatabase.__init__`.
+        '''
         super().__init__(**kwargs)
         
     # -------------------------------------------------------------------------
-    # setup and indexing functions
+    # Hooks: describe ONE SQLite file
     # -------------------------------------------------------------------------
     
-    def setup_parameters(self):
-        """Setup the parameters for the acoustic data. Gets the parameters from the SQLite database and calculates the shape and length of the dataset. Saves the parameters to the HDF5 file."""
-        print('Setting up parameters in HDF5 dataset...')
-        self.parameters = self.get_sqlite_parameters()
-        self.parameters['shape'] = (
-            len(self.parameters["waveform_labels"]),
-            math.ceil(self.parameters["primaryAxisRange"]['value'] / abs(self.parameters["primaryAxisStep"]['value'])) + 1,
-            math.ceil(self.parameters["secondaryAxisRange"]['value'] / abs(self.parameters["secondaryAxisStep"]['value'])) + 1,
-            len(self.parameters["time_array"]))
-        self.parameters['len'] = self.parameters['shape'][1]*self.parameters['shape'][2]
+    def block_shape(self, db: AcousticSQlite, parameters: dict) -> tuple[int, ...]:
+        """Shape of the block of one scan file, excluding W and T: (1, X, Z).
         
-        self.shape = self.parameters['shape']
-        self.len = self.parameters['len']
-        
-        self.save_parameters()
-
-    def sqlite_to_h5(self): 
-        """Convert the SQLite database to an HDF5 file.
-        This method sets up the parameters, raw dataset, and indexing parameters. 
-        """
-        self.setup_parameters()
-
-        self.setup_raw_dataset()
-        self.fill_raw_dataset(self.idx_sqlite_data_generator())
-        
-        self.write_indexed_parameters()
-        
-        print(f'\tFinished')
-
-    def idx_sqlite_data_generator(self):
-        '''Generate indexed data from the SQLite database. 
-        This method yields tuples of indices and corresponding waveform data for each waveform label, X coordinate, and Z coordinate. 
-        The indices are in the format (waveform_index, x_index, z_index), and the waveform data is fetched from the SQLite database using the fetch_waveform method.
-        '''
-        for w,waveform in enumerate(self.parameters['waveform_labels']):
-            for x in range(self.shape[1]):
-                for z in range(self.shape[2]):
-                    yield (w,x,z), self.sqlite_database.fetch_waveform(waveform, x+z*self.shape[1])
-
-    def w_x_z_generator(self):
-        '''Generate indices for waveform, X coordinate, and Z coordinate.
-        This method yields tuples of indices for each waveform label, X coordinate, and Z coordinate.
-        The indices are in the format (waveform_index, x_index, z_index).
-        '''
-        for w in range(len(self.parameters['waveform_labels'])):
-            for x in range(self.shape[1]):
-                for z in range(self.shape[2]):
-                    yield (w,x,z)
-
-    # -------------------------------------------------------------------------
-    # Indexing
-    # -------------------------------------------------------------------------
-    
-    def write_indexed_parameters(self, keys=['collection_index', 'time_collected', 'X', 'Z']):
-        """Write indexed parameters to the HDF5 file. Calls setup and fill functions with specific indexer.
-
         Parameters
         ----------
-        keys : list[str]
-            List of parameter names to write.
-        values : list[np.ndarray]
-            List of parameter values to write.
-        shapes : list[tuple]
-            List of shapes for each parameter.
+        db : AcousticSQlite
+            The open SQLite database.
+        parameters : dict
+            The parameters of this file, from `get_sqlite_parameters`.
         """
-        print(f'Writing indexed parameters for: {keys}')
-        values = (self.sqlite_database.fetch_column(column) for column in (*keys,))
-        shapes=[self.shape[1:3], self.shape[1:3], self.shape[1:3], self.shape[1:3]] # TODO better way to do this? shapes should be based on the length of the values, but we don't know that until we fetch them.
-        # TODO: add cases for if there is offset, gain and autorange 
+        # TODO: confirm each multi-scan file holds exactly one scan (collection_index restarts at 0), see ultrasonicTesting/multiscan.py
+        return (1,
+                math.ceil(parameters["primaryAxisRange"]['value'] / abs(parameters["primaryAxisStep"]['value'])) + 1,
+                math.ceil(parameters["secondaryAxisRange"]['value'] / abs(parameters["secondaryAxisStep"]['value'])) + 1)
+    
+    def block_index(self, row: int, block: tuple[int, ...]) -> tuple[int, ...]:
+        """Position (0, x, z) of a SQLite row in the scan. Rows are collected with x fastest: row = x + z*X.
         
-        self.setup_indexed_parameters(keys, shapes)
-        self.fill_indexed_parameter(keys, values, shapes)
-    
-    # -------------------------------------------------------------------------
-    # preprocessing
-    # -------------------------------------------------------------------------
-    
-    def write_preprocessed_data(self, **kwargs):
-        '''Write preprocessed data to the HDF5 file.
-
         Parameters
         ----------
-        **kwargs
-            Parameters passed to :meth:`setup_preprocessed_data`. See that
-            method for the available preprocessing options.
-        '''
-        self.setup_preprocessed_data(**kwargs)
-        self.fill_preprocessed_data(self.w_x_z_generator() )
-        print('\tFinished')
+        row : int
+            The row of the SQLite acoustics table.
+        block : tuple[int, ...]
+            The block shape (1, X, Z) of this file.
+        """
+        return (0, row % block[1], row // block[1])
  
-    # -------------------------------------------------------------------------
-    # alignment
-    # -------------------------------------------------------------------------
-        
-    def write_first_break_aligned_data(self, **kwargs): 
-        """Align the first break of the waveforms in the dataset and write to the HDF5 file.
-
-        Parameters
-        ----------
-        **kwargs
-            Parameters passed to :meth:`setup_first_break`. See that
-            method for the available alignment options.
-        """
-        self.setup_first_break_aligned_data(**kwargs)
-        self.fill_first_break_aligned_data(self.w_x_z_generator(), **kwargs)
-        print('\tFinished')
-       
-    # -------------------------------------------------------------------------
-    # basic analysis
-    # -------------------------------------------------------------------------
-    
-    def write_tof_data(self, from_group='preprocessed_data', threshold_fraction=0.1, crop=None):
-        """Write time of flight data to the HDF5 file. Calls setup and fill functions with specific indexer."""
-        self.setup_tof_data(from_group=from_group, threshold_fraction=threshold_fraction, crop=crop)
-        self.fill_tof_data(self.w_x_z_generator(), from_group=from_group, crop=crop)
-        print('\tFinished')
-        
-    def write_amplitude_data(self, from_group='preprocessed_data', crop=None):
-        """Write amplitude data to the HDF5 file. Calls setup and fill functions with specific indexer."""
-        self.setup_amplitude_data(from_group, crop)
-        self.fill_amplitude_data(self.w_x_z_generator(), from_group, crop)
-        print('\tFinished')    
-           
-    # -------------------------------------------------------------------------
-    # FFT
-    # -------------------------------------------------------------------------
-    
-    def write_fft_data(self, from_group, window=np.hanning, **kwargs): 
-        '''Write preprocessed data to the HDF5 file.
-
-        Parameters
-        ----------
-        **kwargs
-            Parameters passed to :meth:`setup_preprocessed_data`. See that
-            method for the available preprocessing options.
-        '''
-        self.setup_fft_data(from_group=from_group, **kwargs)
-        self.fill_fft_data(self.w_x_z_generator(), from_group = from_group,**kwargs )
-        print('\tFinished')
-    
-    # -------------------------------------------------------------------------
-    # correlation functions
-    # -------------------------------------------------------------------------
-    
-    def write_xcorrelation_data(self, mother_db_path: str, from_group='preprocessed_data', mode='same'):
-        """Write cross-correlation data to the HDF5 file. Calls setup and fill functions with specific indexer."""
-        self.setup_xcorrelation_data(mother_db_path, from_group, mode)
-        self.fill_xcorrelation_data(self.w_x_z_generator(), from_group, mode)
-        print('\tFinished')  
-
-    # -------------------------------------------------------------------------
-    # Time-frequency 
-    # -------------------------------------------------------------------------
-
-    def write_cwt_data(self, from_group='preprocessed_data', wavelet_name='cmor0.5-1.0', n_scales=100,):
-        """Write cross-correlation data to the HDF5 file. Calls setup and fill functions with specific indexer."""
-        self.setup_cwt_data(from_group, wavelet_name, n_scales)
-        self.fill_cwt_data(self.w_x_z_generator(), from_group,)
-        print('\tFinished')  
-
-
     # -------------------------------------------------------------------------
     # basic viz
     # -------------------------------------------------------------------------
+    # TODO: viz methods assume (W, X, Z, ...). For multi-file scans (W, N, X, Z, ...) add a scan= argument that slices [:, scan] first.
+
+    def _img_panel(self, ax, image: np.ndarray, idx: tuple | None, cbar_label: str, title: str, cmap: str | None = None):
+        '''Image of one channel over the (X, Z) grid, Z vertical, with the selected (x, z) marked.
+
+        Parameters
+        ----------
+        ax : plt.Axes
+            The axes to plot on.
+        image : np.ndarray
+            The image, shape (X, Z).
+        idx : tuple | None
+            The selected (x, z, ...) index, marked with a red dot. None for no marker.
+        cbar_label : str
+            The colorbar label.
+        title : str
+            The axes title.
+        cmap : str | None, optional
+            The colormap, by default None (matplotlib default).
+        '''
+        a = ax.imshow(image.T, cmap=cmap)
+        plt.colorbar(a, ax=ax, label=cbar_label)
+        ax.set_title(title)
+        if idx is not None: ax.plot(idx[0], idx[1], 'ro', markersize=5)
+
+    def _view_img_and_line(self, dset: h5py.Dataset, x: np.ndarray, idx: tuple, quantity: str, ylabel: str, what: str,
+                           from_group: str, xlabel: str = 'Time (us)', x_name: str = 't', x_unit: str = 'us',
+                           unwrap: bool = False, cmap: str | None = None, scale: float = 1.0, crop: list[int] | None = None):
+        '''Shared layout of the *_img_plot methods: one image per channel of `quantity` at sample idx[-1] (top panels),
+        and every channel's line at (x, z) = idx[:-1] (bottom panel). Only the image slice and the one line are read.
+
+        Parameters
+        ----------
+        dset : h5py.Dataset
+            The open dataset, shape (W, X, Z, n).
+        x : np.ndarray
+            The last-axis coordinates (time or frequency), shape (n,).
+        idx : tuple
+            (x_index, z_index, sample_index). The sample index is relative to `crop`.
+        quantity : str
+            See `_derived`.
+        ylabel : str
+            The colorbar and y axis label.
+        what : str
+            Description of the quantity for the title, e.g. 'inst. magnitude'.
+        from_group : str
+            The group of the dataset, for the title.
+        xlabel : str, optional
+            The x axis label of the line plot, by default 'Time (us)'.
+        x_name, x_unit : str, optional
+            Symbol and unit of the selected sample in the title, by default 't' and 'us'.
+        unwrap : bool, optional
+            Unwrap the phase, by default False.
+        cmap : str | None, optional
+            The colormap of the images, by default None.
+        scale : float, optional
+            Factor applied to the quantity, e.g. FFT normalization, by default 1.
+        crop : list[int] | None, optional
+            [start, stop] last-axis indices of the line plot, by default None (all).
+        '''
+        crop = (0, dset.shape[-1]) if crop is None else crop
+        k = crop[0] + idx[-1]
+        images = scale*self._read_derived(dset, (Ellipsis,), quantity, x, k=k, unwrap=unwrap) # (W, X, Z)
+        lines = scale*self._read_derived(dset, idx[:-1], quantity, x, unwrap=unwrap)[..., crop[0]:crop[1]] # (W, n)
+
+        fig, ax = self._stacked_axes(1 + len(images))
+        for i, image in enumerate(images): self._img_panel(ax[i], image, idx, ylabel, self.parameters['waveform_labels'][i], cmap)
+        self._plot_channels(ax[-1], x[crop[0]:crop[1]], lines, xlabel, ylabel, vline=x[k])
+        self._legend_below(ax[-1])
+        self._show(fig, f'{x_name}=({x[k]:.2f} {x_unit}), x,z=({idx[0]},{idx[1]} mm), {what} from {from_group}')
+
+    def _view_channel_images(self, from_group: str, from_dataset: str, idx: tuple | None, cbar_label: str, unit: str, what: str):
+        '''One image per channel of a per-position dataset (e.g. 'tof', 'amplitude'), scaled by 1e-3.
+
+        Parameters
+        ----------
+        from_group, from_dataset : str
+            The dataset, shape (W, X, Z).
+        idx : tuple | None
+            The (x, z) index to mark and print the value of, or None.
+        cbar_label : str
+            The colorbar label.
+        unit : str
+            The unit of the printed value.
+        what : str
+            Description of the dataset for the title, e.g. 'ToF'.
+        '''
+        with self.open_h5('r') as h5: images = 1e-3*h5[from_group][from_dataset][()]
+        fig, ax = self._stacked_axes(len(images), width=2*len(images), height=3/len(images))
+        for i, image in enumerate(images):
+            title = self.parameters['waveform_labels'][i] + (f' {image[*idx]:.2f} {unit}' if idx is not None else '')
+            self._img_panel(ax[i], image, idx, cbar_label, title)
+        self._show(fig, f'{what} of {from_group}' + (f', x,z=({idx[0]},{idx[1]})' if idx is not None else ''))
 
     def view_img_plot(self, idx, from_group = 'preprocessed_data', from_dataset = 'waveforms'): 
         '''View the image plot for a specific index.
 
         Parameters
         ----------
-        idx : int
-            The index of the data to view. Excludes the waveform axis, so it should be a tuple of (x_index, z_index, y_index).
+        idx : tuple
+            (x_index, z_index, time_index). Excludes the waveform axis.
         from_group : str, optional
             The group in the HDF5 file from which to retrieve the data.
+        from_dataset : str, optional
+            The dataset to plot, by default 'waveforms'.
         '''
-        fig, ax = plt.subplots(1+self.shape[0], 1, figsize=(6, 2*(1+self.shape[0])))
-        ax = ax.flatten()
-        with self.open_h5() as h5:
-            data = h5[from_group][from_dataset]
-            time_array = h5[from_group][from_dataset].attrs['time_array']/1e3
-            for i, dat in enumerate(data):
-                a = ax[i].imshow(dat[...,idx[-1]].T,)
-                plt.colorbar(a, ax=ax[i], label='Ampl. (mV)')
-                ax[i].set_title(self.parameters['waveform_labels'][i])
-                ax[i].plot(idx[0], idx[1], 'ro', markersize=5)
-                
-                ax[-1].plot(time_array, dat[*idx[:-1]], label=self.parameters['waveform_labels'][i])
-                ax[-1].axvline(x=time_array[idx[-1]], color='r', linestyle='--', linewidth=1)
-                ax[-1].set_xlabel('Time (us)')
-                ax[-1].set_ylabel('Ampl. (mV)')
-            ax[-1].legend(loc='upper center', bbox_to_anchor=(0.5, -0.5), ncol=2, borderaxespad=0.)
-        fig.suptitle('t=({} us), x,z=({},{} mm), {} from {}'.format(time_array[idx[-1]], idx[0], idx[1], from_dataset, from_group))
-        fig.tight_layout()
-        fig.show()
+        with self.open_h5('r') as h5:
+            dset = h5[from_group][from_dataset]
+            self._view_img_and_line(dset, dset.attrs['time_array']/1e3, idx, 'value', 'Ampl. (mV)', from_dataset, from_group)
 
     def view_instantaneous_amplitude_img_plot(self, idx, from_group = 'preprocessed_data'): 
-        '''View the image plot for a specific index.
+        '''View the instantaneous amplitude abs(hilbert) image and line plot for a specific index.
 
         Parameters
         ----------
-        idx : int
-            The index of the data to view. Excludes the waveform axis, so it should be a tuple of (x_index, z_index, y_index).
+        idx : tuple
+            (x_index, z_index, time_index). Excludes the waveform axis.
         from_group : str, optional
             The group in the HDF5 file from which to retrieve the data.
         '''
-        fig, ax = plt.subplots(1+self.shape[0], 1, figsize=(6, 2*(1+self.shape[0])))
-        ax = ax.flatten()
-        with self.open_h5() as h5:
-            data = h5[from_group]['hilbert']
-            time_array = h5[from_group]['hilbert'].attrs['time_array']/1e3
-            for i, dat in enumerate(data):
-                a = ax[i].imshow(abs(dat[...,idx[-1]]).T,)
-                plt.colorbar(a, ax=ax[i], label='Ampl. (au)')
-                ax[i].set_title(self.parameters['waveform_labels'][i])
-                ax[i].plot(idx[0], idx[1], 'ro', markersize=5)
-                
-                ax[-1].plot(time_array, abs(dat[*idx[:-1]]), label=self.parameters['waveform_labels'][i])
-                ax[-1].axvline(x=time_array[idx[-1]], color='r', linestyle='--', linewidth=1)
-                ax[-1].set_xlabel('Time (us)')
-                ax[-1].set_ylabel('Ampl. (au)')
-            ax[-1].legend(loc='upper center', bbox_to_anchor=(0.5, -0.5), ncol=2, borderaxespad=0.)
-        fig.suptitle('t=({} us), x,z=({},{} mm), inst. magnitude from {}'.format(time_array[idx[-1]], idx[0], idx[1], from_group))
-        fig.tight_layout()
-        fig.show()
+        with self.open_h5('r') as h5:
+            dset = h5[from_group]['hilbert']
+            self._view_img_and_line(dset, dset.attrs['time_array']/1e3, idx, 'amplitude', 'Ampl. (au)', 'inst. magnitude', from_group)
     
     def view_instantaneous_phase_img_plot(self, idx, from_group = 'preprocessed_data', unwrap=False):
-        '''View the image plot for a specific index.
+        '''View the instantaneous phase angle(hilbert) image and line plot for a specific index.
 
         Parameters
         ----------
-        idx : int
-            The index of the data to view. Excludes the waveform axis, so it should be a tuple of (x_index, z_index, y_index).
+        idx : tuple
+            (x_index, z_index, time_index). Excludes the waveform axis.
         from_group : str, optional
             The group in the HDF5 file from which to retrieve the data.
         unwrap : bool, optional
             Whether to unwrap the phase data.
         '''
-        cmap = 'viridis' if unwrap else 'twilight'
-        fig, ax = plt.subplots(1+self.shape[0], 1, figsize=(6, 2*(1+self.shape[0])))
-        ax = ax.flatten()
-        with self.open_h5() as h5:
-            data = h5[from_group]['hilbert']
-            time_array = h5[from_group]['hilbert'].attrs['time_array']/1e3
-            for i, dat in enumerate(data):
-                if unwrap: phase_data = np.unwrap(np.angle(dat), axis=-1)
-                else: phase_data = np.angle(dat)
-
-                a = ax[i].imshow(phase_data[...,idx[-1]].T, cmap=cmap)
-                plt.colorbar(a, ax=ax[i], label='Phase (rad)')
-                ax[i].set_title(self.parameters['waveform_labels'][i])
-                ax[i].plot(idx[0], idx[1], 'ro', markersize=5)
-                
-                ax[-1].plot(time_array, phase_data[*idx[:-1]], label=self.parameters['waveform_labels'][i])
-                ax[-1].axvline(x=time_array[idx[-1]], color='r', linestyle='--', linewidth=1)
-                ax[-1].set_xlabel('Time (us)')
-                ax[-1].set_ylabel('Phase (rad)')
-            ax[-1].legend(loc='upper center', bbox_to_anchor=(0.5, -0.5), ncol=2, borderaxespad=0.)
-        fig.suptitle('t=({} us), x,z=({},{} mm), inst. phase from {}'.format(time_array[idx[-1]], idx[0], idx[1], from_group))
-        fig.tight_layout()
-        fig.show()
+        with self.open_h5('r') as h5:
+            dset = h5[from_group]['hilbert']
+            self._view_img_and_line(dset, dset.attrs['time_array']/1e3, idx, 'phase', 'Phase (rad)', 'inst. phase', from_group,
+                                    unwrap=unwrap, cmap='viridis' if unwrap else 'twilight')
     
     def view_instantaneous_frequency_img_plot(self, idx, from_group = 'preprocessed_data'): #TODO: check
-        '''View the image plot for instantanoues freuqency of specific index. Works with analytic signal
+        '''View the instantaneous frequency image and line plot for a specific index. Works with analytic signal.
 
         Parameters
         ----------
-        idx : int
-            The index of the data to view. Excludes the waveform axis, so it should be a tuple of (x_index, z_index, y_index).
+        idx : tuple
+            (x_index, z_index, time_index). Excludes the waveform axis.
         from_group : str, optional
             The group in the HDF5 file from which to retrieve the data.
         '''
-        fig, ax = plt.subplots(1+self.shape[0], 1, figsize=(6, 2*(1+self.shape[0])))
-        ax = ax.flatten()
-        with self.open_h5() as h5:
-            data = h5[from_group]['hilbert']
-            time_array = h5[from_group]['hilbert'].attrs['time_array']/1e3
-            for i, dat in enumerate(data):
-                phase_data = np.unwrap(np.angle(dat), axis=-1)
-                inst_freq_data = np.gradient(phase_data, 2*np.pi*time_array, axis=-1)
-                
-                a = ax[i].imshow(inst_freq_data[...,idx[-1]].T,)
-                plt.colorbar(a, ax=ax[i], label='Inst. Freq. (MHz)')
-                ax[i].set_title(self.parameters['waveform_labels'][i])
-                ax[i].plot(idx[0], idx[1], 'ro', markersize=5)
-                
-                ax[-1].plot(time_array, inst_freq_data[*idx[:-1]], label=self.parameters['waveform_labels'][i])
-                ax[-1].axvline(x=time_array[idx[-1]], color='r', linestyle='--', linewidth=1)
-                ax[-1].set_xlabel('Time (us)')
-                ax[-1].set_ylabel('Inst. Freq. (MHz)')
-            ax[-1].legend(loc='upper center', bbox_to_anchor=(0.5, -0.5), ncol=2, borderaxespad=0.)
-        fig.suptitle('t=({} us), x,z=({},{} mm), inst. freq. from'.format(time_array[idx[-1]], idx[0], idx[1], from_group))
-        fig.tight_layout()
-        fig.show()
+        with self.open_h5('r') as h5:
+            dset = h5[from_group]['hilbert']
+            self._view_img_and_line(dset, dset.attrs['time_array']/1e3, idx, 'frequency', 'Inst. Freq. (MHz)', 'inst. freq.', from_group)
 
     def img_tof(self, idx=None, from_group='preprocessed_data'): #TODO: check
-        '''View the image plot for a specific index.
+        '''View the time of flight image of every channel.
 
         Parameters
         ----------
-        idx : int
-            The index of the data to view. Excludes the waveform axis, so it should be a tuple of (x_index, z_index, y_index).
+        idx : tuple | None, optional
+            (x_index, z_index) to mark and print the value of, by default None.
         from_group : str, optional
             The group in the HDF5 file from which to retrieve the data.
         '''
-        fig, ax = plt.subplots(self.shape[0], figsize=(self.shape[0]*2, 3))
-        with self.open_h5() as h5:
-            for i, tof in enumerate(h5[from_group]['tof']):
-                a = ax[i].imshow(1e-3*tof.T,)
-                plt.colorbar(a, ax=ax[i], label='ToF (us)')
-                if idx is not None:
-                    ax[i].plot(idx[0], idx[1], 'ro', markersize=5)
-                    ax[i].set_title(self.parameters['waveform_labels'][i]+' {:.2f}'.format(tof[*idx]*1e-3)+' us')
-                else: ax[i].set_title(self.parameters['waveform_labels'][i])
-            
-        fig.suptitle('ToF of {}{}'.format(from_group, f', x,z=({idx[0]},{idx[1]})' if idx is not None else ''))
-        fig.tight_layout()
-        fig.show()
+        self._view_channel_images(from_group, 'tof', idx, 'ToF (us)', 'us', 'ToF')
         
     def img_amplitude(self, idx=None, from_group='preprocessed_data'): #TODO: check
-        '''View the image plot for a specific index.
+        '''View the amplitude image of every channel.
 
         Parameters
         ----------
-        idx : int
-            The index of the data to view. Excludes the waveform axis, so it should be a tuple of (x_index, z_index, y_index).
+        idx : tuple | None, optional
+            (x_index, z_index) to mark and print the value of, by default None.
         from_group : str, optional
             The group in the HDF5 file from which to retrieve the data.
         '''
-        fig, ax = plt.subplots(self.shape[0], figsize=(self.shape[0]*2, 3))
-        with self.open_h5() as h5:
-            for i, amplitude in enumerate(h5[from_group]['amplitude']):
-                a = ax[i].imshow(1e-3*amplitude.T,)
-                plt.colorbar(a, ax=ax[i], label='Amplitude (a.u.)')
-                if idx is not None:
-                    ax[i].plot(idx[0], idx[1], 'ro', markersize=5)
-                    ax[i].set_title(self.parameters['waveform_labels'][i]+' {:.2f}'.format(amplitude[*idx]*1e-3)+' a.u.')
-                else: ax[i].set_title(self.parameters['waveform_labels'][i])
-            
-        fig.suptitle('Amplitude of {}{}'.format(from_group, f', x,z=({idx[0]},{idx[1]})' if idx is not None else ''))
-        fig.tight_layout()
-        fig.show()
+        self._view_channel_images(from_group, 'amplitude', idx, 'Amplitude (a.u.)', 'a.u.', 'Amplitude')
 
     def view_fft_amplitude_img_plot(self, idx, crop=None, from_group = 'preprocessed_data'): 
-        '''View the image plot for a specific index.
+        '''View the FFT magnitude image and line plot for a specific index.
 
         Parameters
         ----------
-        idx : int
-            The index of the data to view. Excludes the waveform axis, so it should be a tuple of (x_index, z_index, y_index).
-        crop : tuple, optional
-            The crop bounds for the FFT data.
+        idx : tuple
+            (x_index, z_index, frequency_index). The frequency index is relative to `crop`.
+        crop : list[int] | None, optional
+            [start, stop] frequency indices to plot, by default None (all).
         from_group : str, optional
             The group in the HDF5 file from which to retrieve the data.
         '''
-        fig, ax = plt.subplots(1+self.shape[0], 1, figsize=(6, 2*(1+self.shape[0])))
-        ax = ax.flatten()
-        
-        with self.open_h5() as h5:
-            fft_data = h5[from_group]['fft_data'][...,crop[0]:crop[1]] if crop is not None else h5[from_group]['fft_data']
-            freq_array = h5[from_group]['fft_data'].attrs['freq_array']/1e6
-            
-            for i, dat in enumerate(fft_data):
-                mag = self._abs(dat)/len(dat)*2
-                a = ax[i].imshow(mag[...,idx[-1]].T,)
-                plt.colorbar(a, ax=ax[i], label='Ampl. (au)')
-                ax[i].set_title(self.parameters['waveform_labels'][i])
-                ax[i].plot(idx[0], idx[1], 'ro', markersize=5)
-
-                ax[-1].plot(freq_array[crop[0]:crop[1]], mag[*idx[:-1]], label=self.parameters['waveform_labels'][i])
-                ax[-1].axvline(x=freq_array[idx[-1]], color='r', linestyle='--', linewidth=1)
-                ax[-1].set_xlabel('Frequency (MHz)')
-                ax[-1].set_ylabel('Ampl. (au)')
-                
-            ax[-1].legend(loc='upper center', bbox_to_anchor=(0.5, -0.5), ncol=2, borderaxespad=0.)
-        fig.suptitle('f=({:<.2f} MHz), x,z=({},{} mm), fft magnitude from {}'.format(freq_array[idx[-1]], idx[0], idx[1], from_group))
-        fig.tight_layout()
-        fig.show()
+        with self.open_h5('r') as h5:
+            dset = h5[from_group]['fft_data']
+            self._view_img_and_line(dset, dset.attrs['freq_array']/1e6, idx, 'amplitude', 'Ampl. (au)', 'fft magnitude', from_group,
+                                    xlabel='Frequency (MHz)', x_name='f', x_unit='MHz', scale=2/dset.shape[-1], crop=crop)
     
     def view_fft_phase_img_plot(self, idx, from_group = 'preprocessed_data', crop=None, unwrap=False):
-        '''View the image plot for a specific index.
+        '''View the FFT phase image and line plot for a specific index.
 
         Parameters
         ----------
-        idx : int
-            The index of the data to view. Excludes the waveform axis, so it should be a tuple of (x_index, z_index, y_index).
+        idx : tuple
+            (x_index, z_index, frequency_index). The frequency index is relative to `crop`.
         from_group : str, optional
             The group in the HDF5 file from which to retrieve the data.
+        crop : list[int] | None, optional
+            [start, stop] frequency indices to plot, by default None (all).
         unwrap : bool, optional
             Whether to unwrap the phase data.
         '''
-        crop = [0, len(self.get_fft_frequencies(idx, self.open_h5(), from_group=from_group)[0])] if crop is None else crop
-        cmap = 'viridis' if unwrap else 'twilight'
-        fig, ax = plt.subplots(1+self.shape[0], 1, figsize=(6, 2*(1+self.shape[0])))
-        ax = ax.flatten()
-        with self.open_h5() as h5:
-            data = h5[from_group]['fft_data']
-            freq_array = h5[from_group]['fft_data'].attrs['freq_array']/1e6
-            for i, dat in enumerate(data):
-                if unwrap: phase_data = np.unwrap(np.angle(dat), axis=-1)[...,crop[0]:crop[1]]
-                else: phase_data = np.angle(dat)[...,crop[0]:crop[1]]
-                
-                a = ax[i].imshow(phase_data[...,idx[-1]].T, cmap=cmap)
-                plt.colorbar(a, ax=ax[i], label='Phase (rad)')
-                ax[i].set_title(self.parameters['waveform_labels'][i])
-                ax[i].plot(idx[0], idx[1], 'ro', markersize=5)
-                
-                ax[-1].plot(freq_array[crop[0]:crop[1]], phase_data[*idx[:-1]], label=self.parameters['waveform_labels'][i])
-                ax[-1].axvline(x=freq_array[idx[-1]], color='r', linestyle='--', linewidth=1)
-                ax[-1].set_xlabel('Frequency (MHz)')
-                ax[-1].set_ylabel('Phase (rad)')
-            ax[-1].legend(loc='upper center', bbox_to_anchor=(0.5, -0.5), ncol=2, borderaxespad=0.)
-        fig.suptitle('f=({:.2f} MHz), x,z=({},{} mm), inst. phase from {}'.format(freq_array[idx[-1]], idx[0], idx[1], from_group))
-        fig.tight_layout()
-        fig.show()
+        with self.open_h5('r') as h5:
+            dset = h5[from_group]['fft_data']
+            self._view_img_and_line(dset, dset.attrs['freq_array']/1e6, idx, 'phase', 'Phase (rad)', 'fft phase', from_group,
+                                    xlabel='Frequency (MHz)', x_name='f', x_unit='MHz', unwrap=unwrap,
+                                    cmap='viridis' if unwrap else 'twilight', crop=crop)
     
     def view_fft_gdelay_img_plot(self, idx, from_group = 'preprocessed_data', crop=None): #TODO: check
-        '''View the image plot for instantanoues freuqency of specific index. Works with analytic signal
+        '''View the group delay image and line plot for a specific index. See `_group_delay`.
 
         Parameters
         ----------
-        idx : int
-            The index of the data to view. Excludes the waveform axis, so it should be a tuple of (x_index, z_index, y_index).
+        idx : tuple
+            (x_index, z_index, frequency_index). The frequency index is relative to `crop`.
         from_group : str, optional
             The group in the HDF5 file from which to retrieve the data.
+        crop : list[int] | None, optional
+            [start, stop] frequency indices to plot, by default None (all).
         '''
-        crop = [0, len(self.get_fft_frequencies(idx, self.open_h5(), from_group=from_group)[0])] if crop is None else crop
-        fig, ax = plt.subplots(1+self.shape[0], 1, figsize=(6, 2*(1+self.shape[0])))
-        ax = ax.flatten()
-        with self.open_h5() as h5:
-            data = h5[from_group]['fft_data']
-            freq_array = h5[from_group]['fft_data'].attrs['freq_array']/1e6
-            for i, dat in enumerate(data):
-                phase_data = np.unwrap(np.angle(dat), axis=-1)
-                gdelay_data = np.gradient(phase_data, 2*np.pi*freq_array, axis=-1)[...,crop[0]:crop[1]]
-                
-                a = ax[i].imshow(gdelay_data[...,idx[-1]].T,)
-                plt.colorbar(a, ax=ax[i], label='Group Delay (us)')
-                ax[i].set_title(self.parameters['waveform_labels'][i])
-                ax[i].plot(idx[0], idx[1], 'ro', markersize=5)
-                
-                ax[-1].plot(freq_array[crop[0]:crop[1]], gdelay_data[*idx[:-1]], label=self.parameters['waveform_labels'][i])
-                ax[-1].axvline(x=freq_array[idx[-1]], color='r', linestyle='--', linewidth=1)
-                ax[-1].set_xlabel('Frequency (MHz)')
-                ax[-1].set_ylabel('Group Delay (us)')
-            ax[-1].legend(loc='upper center', bbox_to_anchor=(0.5, -0.5), ncol=2, borderaxespad=0.)
-        fig.suptitle('f=({:<.2f} MHz), x,z=({},{} mm), group delay from {}'.format(freq_array[idx[-1]], idx[0], idx[1], from_group))
-        fig.tight_layout()
-        fig.show()
+        with self.open_h5('r') as h5:
+            dset = h5[from_group]['fft_data']
+            self._view_img_and_line(dset, dset.attrs['freq_array']/1e6, idx, 'group_delay', 'Group Delay (us)', 'group delay', from_group,
+                                    xlabel='Frequency (MHz)', x_name='f', x_unit='MHz', crop=crop)
 
     def view_img_correlation(self, idx=None, from_group='first_break_aligned', from_dataset='x_corr'):
-        '''View the image plot for a specific index.
-    
+        '''View the cross-correlation image and line plot for a specific index.
+
         Parameters
         ----------
-        idx : int
-            The index of the data to view. Excludes the waveform axis, so it should be a tuple of (x_index, z_index, y_index).
+        idx : tuple
+            (x_index, z_index, lag_index). Excludes the waveform axis.
         from_group : str, optional
             The group in the HDF5 file from which to retrieve the data.
+        from_dataset : str, optional
+            The cross-correlation dataset to plot, by default 'x_corr'.
         '''
-        fig, ax = plt.subplots(1+self.shape[0], 1, figsize=(6, 2*(1+self.shape[0])))
-        ax = ax.flatten()
-        with self.open_h5() as h5:
-            data = h5[from_group][from_dataset]
-            time_lag = h5[from_group][from_dataset].attrs['lags']/1e3
-            for i, dat in enumerate(data):
-                a = ax[i].imshow(dat[...,idx[-1]].T,)
-                plt.colorbar(a, ax=ax[i], label='Ampl. (mV)')
-                ax[i].set_title(self.parameters['waveform_labels'][i])
-                ax[i].plot(idx[0], idx[1], 'ro', markersize=5)
-                
-                ax[-1].plot(time_lag, dat[*idx[:-1]], label=self.parameters['waveform_labels'][i])
-                ax[-1].axvline(x=time_lag[idx[-1]], color='r', linestyle='--', linewidth=1)
-                ax[-1].set_xlabel('Time lag (us)')
-                ax[-1].set_ylabel('Ampl. (mV)')
-            ax[-1].legend(loc='upper center', bbox_to_anchor=(0.5, -0.5), ncol=2, borderaxespad=0.)
-        fig.suptitle('t=({} us), x,z=({},{} mm), {} from {}'.format(time_lag[idx[-1]], idx[0], idx[1], from_dataset, from_group))
-        fig.tight_layout()
-        fig.show()
+        with self.open_h5('r') as h5:
+            dset = h5[from_group][from_dataset]
+            self._view_img_and_line(dset, dset.attrs['lags']/1e3, idx, 'value', 'Ampl. (mV)', from_dataset, from_group,
+                                    xlabel='Time lag (us)')
  
       
-class AcousticsSweepDatabase(AcousticDatabaseMultiScan):
-    """Acoustics database subclass for sweep experiments (collection_index <-> single swept parameter)."""
+class AcousticsSweepDatabase(AcousticDatabase):
+    """Acoustics database subclass for sweep experiments (collection_index <-> swept parameter values).
+    
+    Each SQLite file holds one sweep of S_i points (ultrasonicTesting/repeatPulse.py: sweepParameters). 
+    Files are concatenated along the sweep index S::
 
-    # -------------------------------------------------------------------------
-    # collection indexing
-    # -------------------------------------------------------------------------
+        one file  : (W, S_1, T)
+        N files   : (W, S_1 + ... + S_N, T)
 
-    def create_collection_index_mapping(self) -> None:
-        """Map collection_index to the swept parameter's values.
-        """
-        if self.parameters.get("experiment") != "sweep":
-            raise ValueError("Parameters do not describe a sweep experiment")
-
-        sweep_params = ast.literal_eval(self.parameters["sweepParams"])
-        idx = 0
-        for key, vals in sweep_params.items():
-            mapping = {}
-            self._add_column(key, self.acoustics_table, type=self.types_dict.get(type(vals[0]).__name__, "REAL"))
-            for val in vals:
-                mapping[idx] = val
-                idx += 1
-            self.store_acoustics_value(collection_index=list(mapping.keys()), column=key, value=list(mapping.values()))
-
-    def get_sweep_column(self) -> str:
-        """Get the name of the swept parameter column.
-
-        Returns
-        -------
-        str
-            The name of the swept parameter.
-        """
-        sweep_params = ast.literal_eval(self.parameters["sweepParams"])
-        return next(iter(sweep_params))
-
-    def get_sweep_values(self) -> list[Any]:
-        """Get the swept parameter's values, ordered by collection_index.
-
-        Returns
-        -------
-        list[Any]
-            The swept parameter values.
-        """
-        column = self.get_sweep_column()
-        query = f"SELECT {self._quote(column)} FROM {self._quote(self.acoustics_table)} ORDER BY collection_index"
-        return [r[0] for r in self.connection.execute(query)]
-
-    def fetch_collection_index_by_value(self, value: Any) -> int:
-        """Fetch the collection_index matching a swept parameter value.
+    The swept values are not stored per row in the SQLite file. They are rebuilt from sweepParams and written to
+    indexed_parameters/<parameter> with shape (S,), next to indexed_parameters/file_index.
+    """
+    
+    def __init__(self, **kwargs):
+        '''Initialize the AcousticsSweepDatabase.
 
         Parameters
         ----------
-        value : Any
-            The swept parameter value to look up.
+        **kwargs
+            Passed to `AcousticDatabase.__init__`.
+        '''
+        super().__init__(**kwargs)
+    
+    # -------------------------------------------------------------------------
+    # Hooks: describe ONE SQLite file
+    # -------------------------------------------------------------------------
+    
+    def block_shape(self, db: AcousticSQlite, parameters: dict) -> tuple[int, ...]:
+        """Shape of the block of one sweep file, excluding W and T: (S_i,).
+        
+        Parameters
+        ----------
+        db : AcousticSQlite
+            The open SQLite database.
+        parameters : dict
+            The parameters of this file, from `get_sqlite_parameters`.
+        """
+        return (len(db),)
+    
+    def block_index(self, row: int, block: tuple[int, ...]) -> tuple[int, ...]:
+        """Position (s,) of a SQLite row in the sweep.
+        
+        Parameters
+        ----------
+        row : int
+            The row of the SQLite acoustics table.
+        block : tuple[int, ...]
+            The block shape (S_i,) of this file.
+        """
+        return (row,)
+    
+    def row_parameters(self, db: AcousticSQlite) -> dict[str, np.ndarray]:
+        """Value of every swept parameter at each row of one sweep file.
+        The row order IS the sweepParams list order (shuffled or not): repeatPulse.sweepParameters runs each key in order,
+        each of its values in list order, with the other keys at their base value, and saves that same list.
+        
+        Parameters
+        ----------
+        db : AcousticSQlite
+            The open SQLite database.
 
         Returns
         -------
-        int
-            The matching collection_index.
+        dict[str, np.ndarray]
+            Swept parameter name -> array of shape (len(db),). NaN for rows beyond sweepParams.
         """
-        column = self.get_sweep_column()
-        query = f"SELECT collection_index FROM {self._quote(self.acoustics_table)} WHERE {self._quote(column)}=?"
-        row = self.connection.execute(query, (value,)).fetchone()
-        if row is None:
-            raise ValueError(f"No collection_index found for {column}={value}")
-        return int(row[0])
+        # TODO: (ultrasonicTesting) store the swept value as a per-row column, so the row order never has to be inferred
+        sweep = ast.literal_eval(db.parameters['sweepParams'])
+        rows = [(key, value) for key, values in sweep.items() for value in values]
+        if len(rows) != len(db): print(f'Warning: {db.path} has {len(db)} rows but sweepParams describes {len(rows)}')
+        
+        out = {}
+        for key in sweep:
+            column = np.full(len(db), np.nan)
+            n = min(len(db), len(rows))
+            column[:n] = [float(value) if k == key else float(db.parameters[key]) for k, value in rows[:n]]
+            out[key] = column
+        return out
+    
+    def get_sweep_values(self, key: str | None = None) -> np.ndarray:
+        """Get the swept parameter's values along the sweep axis S, from the HDF5 file, in collection order.
 
+        Parameters
+        ----------
+        key : str | None, optional
+            The swept parameter, by default the first key of sweepParams.
 
+        Returns
+        -------
+        np.ndarray
+            The swept values, shape (S,).
+        """
+        if key is None:
+            sweep = self.parameters['sweepParameters']['value']
+            key = next(iter(ast.literal_eval(sweep if isinstance(sweep, str) else sweep[0])))
+        return self.get_indexed_parameter(key)
+
+    def get_sorted(self, key: str | None = None) -> tuple[np.ndarray, np.ndarray]:
+        """Sort the sweep axis by a swept parameter, e.g. for a shuffled frequency sweep.
+        The HDF5 data stays in collection order; apply `order` after reading, since h5py fancy indexing
+        needs increasing indices::
+
+            values, order = db.get_sorted('transducerFrequency')
+            with db.open_h5('r') as h5: traces = h5['raw_data/waveforms'][w][order]
+
+        Parameters
+        ----------
+        key : str | None, optional
+            The swept parameter, by default the first key of sweepParams.
+
+        Returns
+        -------
+        tuple[np.ndarray, np.ndarray]
+            The sorted values (S,) and the sort order (S,). Repeated values keep their collection order.
+        """
+        values = self.get_sweep_values(key)
+        order = np.argsort(values, kind='stable')
+        return values[order], order
+
+    def _sweep_rows(self) -> dict[str, np.ndarray]:
+        """Rows of the sweep axis S belonging to each swept parameter, rebuilt from each file's sweepParams
+        (each key in order, each of its values in list order) and indexed_parameters file_index, row_in_file.
+
+        Returns
+        -------
+        dict[str, np.ndarray]
+            Swept parameter name -> boolean mask of shape (S,).
+        """
+        sweep = self.parameters['sweepParameters']
+        n_files = len(self.parameters['source_files'])
+        per_file = sweep['value'] if sweep.get('varying') else [sweep['value']]*n_files
+        file_index = self.get_indexed_parameter('file_index').astype(int)
+        row = self.get_indexed_parameter('row_in_file').astype(int)
+
+        rows = {}
+        for f, params in enumerate(per_file):
+            start = 0
+            for key, values in ast.literal_eval(params).items():
+                mask = (file_index == f) & (row >= start) & (row < start + len(values))
+                rows[key] = rows.get(key, np.zeros(len(row), dtype=bool)) | mask
+                start += len(values)
+        return rows
+
+    def _param_label(self, key: str) -> str:
+        """Axis label of a parameter with its unit, e.g. 'transducerFrequency (MHz)'. Just the name if it has no unit."""
+        unit = self.parameters.get(key, {}).get('unit') if isinstance(self.parameters.get(key), dict) else None
+        return f'{key} ({unit})' if unit else key
+
+    def _view_sweep_and_line(self, idx: tuple, quantity: str, ylabel: str, what: str, from_group: str = 'preprocessed_data',
+                             from_dataset: str = 'hilbert', unwrap: bool = False, sort: bool = True):
+        """Shared layout of the *_sweep_plot methods::
+
+            one panel per swept parameter : quantity at sample t vs the swept value (sort=True) or the sweep index in
+                                            collection order (sort=False), every channel, one line style per SQLite file,
+                                            red line at sweep point s
+            bottom panel                  : quantity vs time at sweep point s, every channel, red line at t
+
+        Only the samples around t (all sweep points) and the one trace at s are read.
+
+        Parameters
+        ----------
+        idx : tuple
+            (sweep_index, time_index).
+        quantity : str
+            See `_derived`.
+        ylabel : str
+            The y axis label.
+        what : str
+            Description of the quantity for the title, e.g. 'inst. magnitude'.
+        from_group : str, optional
+            The group containing the dataset, by default 'preprocessed_data'.
+        from_dataset : str, optional
+            The dataset, by default 'hilbert'.
+        unwrap : bool, optional
+            Unwrap the phase, by default False.
+        sort : bool, optional
+            Plot against the swept value in sorted order (True), or against the sweep index in collection order (False),
+            e.g. to see drift over time in a shuffled sweep. By default True.
+        """
+        s, t = idx
+        rows = self._sweep_rows()
+        file_index = self.get_indexed_parameter('file_index').astype(int)
+        stems = [Path(p).stem for p in self.parameters['source_files']]
+        with self.open_h5('r') as h5:
+            dset = h5[from_group][from_dataset]
+            time_array = dset.attrs['time_array']/1e3 # ns -> us
+            column = self._read_derived(dset, (slice(None),), quantity, time_array, k=t, unwrap=unwrap) # (W, S)
+            trace = self._read_derived(dset, (s,), quantity, time_array, unwrap=unwrap) # (W, T)
+
+        files = np.unique(file_index)
+        style = {f: self.LINESTYLES[j % len(self.LINESTYLES)] for j, f in enumerate(files)} # same file, same style in every panel
+        fig, ax = self._stacked_axes(len(rows) + 1, width=7, height=2.5)
+        selected = ''
+        for a, (key, mask) in zip(ax, rows.items()):
+            values = self.get_sweep_values(key)
+            x = values if sort else np.arange(len(values))
+            xlabel = self._param_label(key) if sort else 'Sweep index (collection order)'
+            for f in np.unique(file_index[mask]):
+                sel = np.flatnonzero(mask & (file_index == f))
+                if sort: sel = sel[np.argsort(values[sel], kind='stable')] # swept-value order, e.g. for shuffled sweeps
+                self._plot_channels(a, x[sel], column[:, sel], xlabel, ylabel, linestyle=style[f], marker='o', markersize=2)
+            if mask[s]:
+                a.axvline(x=x[s], color='r', linestyle='--', linewidth=1)
+                unit = self._param_label(key)[len(key):].strip(' ()')
+                selected = f' ({key}={values[s]:g}{" " + unit if unit else ""})'
+            a.set_title(self._param_label(key))
+        self._plot_channels(ax[-1], time_array, trace, 'Time (us)', ylabel, vline=time_array[t])
+        ax[-1].set_title(f'sweep point {s}')
+
+        # One legend below all plots: colors are channels, line styles are files
+        handles = [plt.Line2D([], [], color=f'C{i}', label=l) for i, l in enumerate(self.parameters['waveform_labels'])]
+        if len(files) > 1: handles += [plt.Line2D([], [], color='gray', linestyle=style[f], label=stems[f]) for f in files]
+        bottom = self._figure_legend(fig, handles)
+        self._show(fig, f'{what} from {from_group}\nt=({time_array[t]:.2f} us), s={s}{selected}', bottom)
+
+    # -------------------------------------------------------------------------
+    # Basic viz
+    # -------------------------------------------------------------------------
+
+    def view_sweep_waveform(self, idx: tuple, from_group='preprocessed_data', from_dataset='waveforms', sort=True):
+        """Plot the waveform value at one time across every swept parameter, and at one sweep point across time.
+        See `_view_sweep_and_line`.
+
+        Parameters
+        ----------
+        idx : tuple
+            (sweep_index, time_index).
+        from_group : str, optional
+            The group containing the dataset, by default 'preprocessed_data'.
+        from_dataset : str, optional
+            The dataset to plot, by default 'waveforms'.
+        sort : bool, optional
+            Plot against the swept value in sorted order (True), or the sweep index in collection order (False).
+            By default True.
+        """
+        self._view_sweep_and_line(idx, 'value', 'Ampl. (mV)', from_dataset, from_group, from_dataset, sort=sort)
+
+    def view_instantaneous_amplitude_sweep_plot(self, idx: tuple, from_group='preprocessed_data', sort=True):
+        """Plot the instantaneous amplitude abs(hilbert) at one time across every swept parameter, and at one sweep point
+        across time. See `_view_sweep_and_line`.
+
+        Parameters
+        ----------
+        idx : tuple
+            (sweep_index, time_index).
+        from_group : str, optional
+            The group containing 'hilbert', by default 'preprocessed_data'.
+        sort : bool, optional
+            Plot against the swept value in sorted order (True), or the sweep index in collection order (False).
+            By default True.
+        """
+        self._view_sweep_and_line(idx, 'amplitude', 'Ampl. (au)', 'inst. magnitude', from_group, sort=sort)
+
+    def view_instantaneous_phase_sweep_plot(self, idx: tuple, from_group='preprocessed_data', unwrap=False, sort=True):
+        """Plot the instantaneous phase angle(hilbert) at one time across every swept parameter, and at one sweep point
+        across time. See `_view_sweep_and_line`.
+
+        Parameters
+        ----------
+        idx : tuple
+            (sweep_index, time_index).
+        from_group : str, optional
+            The group containing 'hilbert', by default 'preprocessed_data'.
+        unwrap : bool, optional
+            Whether to unwrap the phase (along time), by default False.
+        sort : bool, optional
+            Plot against the swept value in sorted order (True), or the sweep index in collection order (False).
+            By default True.
+        """
+        self._view_sweep_and_line(idx, 'phase', 'Phase (rad)', 'inst. phase', from_group, unwrap=unwrap, sort=sort)
+
+    def view_instantaneous_frequency_sweep_plot(self, idx: tuple, from_group='preprocessed_data', sort=True):
+        """Plot the instantaneous frequency at one time across every swept parameter, and at one sweep point across time.
+        See `_view_sweep_and_line`.
+
+        Parameters
+        ----------
+        idx : tuple
+            (sweep_index, time_index).
+        from_group : str, optional
+            The group containing 'hilbert', by default 'preprocessed_data'.
+        sort : bool, optional
+            Plot against the swept value in sorted order (True), or the sweep index in collection order (False).
+            By default True.
+        """
+        self._view_sweep_and_line(idx, 'frequency', 'Inst. Freq. (MHz)', 'inst. freq.', from_group, sort=sort)
 
 
 '''Example output of print_sqlite_schema

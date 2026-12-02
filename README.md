@@ -76,7 +76,7 @@ ultrasonic_ml/
 |   |-- source/
 |   |   |-- conf.py (configuration file for building and loading modules)
 |   |   |-- index.rst (structure of the documentation page)
-|   |   |-- examples/ (symlink to Notebooks folder)
+|   |   |-- examples/ (symlink to Notebooks folder, recreated by conf.py if missing)
 |   |   |   ...
 |
 ```
@@ -369,5 +369,8 @@ AcousticScanViewer(AcousticViewer)
 
 
 ## Sphinx documentation
-- When getting started, run `sphinx-build -M html docs/source/ docs/build/`. This shouldn't overwrite existing documentation formatting files.
-- To autogenerate documentation html, from inside docs folder run `sphinx-autobuild source build/html`
+- Install the docs requirements once: `pip install -r docs/requirements.txt`
+- Build from the repo root: `sphinx-build -M html docs/source/ docs/build/`, then open `docs/build/html/index.html`. This shouldn't overwrite existing documentation formatting files.
+- To autogenerate documentation html while editing, from inside docs folder run `sphinx-autobuild source build/html`
+- The API pages (`docs/source/api/`) are regenerated from the numpy-style docstrings on every build. Search the source for `#TODO: fill documentation` for docstrings that still need checking.
+- Notebooks are shown with their saved outputs (not re-run). Add a notebook or markdown file to the docs by listing it in its folder's `index.rst`; new folders are added to `Notebooks/index.rst`. A notebook needs a markdown title cell (`# Title`) to be linked.

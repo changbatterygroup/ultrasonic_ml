@@ -12,17 +12,14 @@ __pycache__/
 *.sqlite3
 *.pickle
 *.h5
+*.env
+*.DS_Store
+
+*.gif
+*/*.gif
 
 # ignore sphinx build files
 docs/build/
 docs/source/api
 docs/source/_static
 docs/source/_templates
-
-*.env
-*/.env
-Notebooks/.env
-Notebooks/.DS_Store
-
-*.gif
-*/*.gif

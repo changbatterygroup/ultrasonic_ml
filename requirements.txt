@@ -11,3 +11,4 @@ bokeh
 moviepy
 PyWavelets
 torch
+python-calamine

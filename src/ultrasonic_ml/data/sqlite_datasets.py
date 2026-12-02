@@ -1,3 +1,4 @@
+"""Thin wrapper around the SQLite files written by the ultrasonic acquisition software."""
 from typing import Any   
 from pathlib import Path
 import io
@@ -233,8 +234,12 @@ class AcousticSQlite:
 
         Parameters
         ----------
-        collection_index : int
-            The index of the collection.
+        collection_index : list[int]
+            The indices of the collections (one per value).
+        column : str
+            The name of the column to store the values in.
+        value : list[Any]
+            The values to store. Numpy arrays are serialized to BLOBs.
         """
         if isinstance(value, np.ndarray):
             value = self.serialize_array(value)
@@ -400,6 +405,10 @@ class AcousticSQlite:
         ----------
         column : str
             The name of the column to add.
+        table : str
+            The name of the table to add the column to.
+        type : str, optional
+            The SQLite type of the column, by default 'REAL'.
         """
             
         if column not in self.get_columns(table):
