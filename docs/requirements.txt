@@ -1,0 +1,5 @@
+# Packages needed to build the documentation (in addition to ../requirements.txt)
+sphinx
+furo
+myst-nb
+sphinx-autobuild
