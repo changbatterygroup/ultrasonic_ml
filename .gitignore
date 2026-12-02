@@ -14,9 +14,11 @@ __pycache__/
 *.h5
 *.env
 *.DS_Store
-
 *.gif
-*/*.gif
+
+# old shi
+*gradient*
+*/datasets.py
 
 # ignore sphinx build files
 docs/build/
