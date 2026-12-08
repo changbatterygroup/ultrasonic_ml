@@ -3,6 +3,12 @@
 
 .. toctree::
    :maxdepth: 2
+   :caption: Guide
+
+   data_structure
+
+.. toctree::
+   :maxdepth: 2
    :caption: Examples
 
    examples/index
