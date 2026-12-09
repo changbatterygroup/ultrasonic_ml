@@ -8,7 +8,7 @@
 
 Using modified notation from the Feiler paper for clarity.
 
-An acoustic waveform $\psi_i$ enters a stack of materials $M_n$. Here layers 0 and 4 are coupled to the transducer and we assume there is no reflective interface.
+An acoustic waveform $\psi_i$ enters a stack of materials $M_n$. Layers 0 and 4 are the transducers on either side. They are treated as half-spaces, so only their impedance enters through the interface matrices $D_{M_0M_1}$ and $D_{M_3M_4}$. The input half-space has an unknown reference plane, which is handled with a fitted phase shift (see [Half-space phase shift](#half-space-phase-shift)).
 
 $$
 \psi_i \rightarrow M_0 \|\ M_1 \|\ M_2 \|\ M_3 \|\ M_4
@@ -21,13 +21,14 @@ $P_{M_n}$ is the propagation matrix through material $M_n$:
 $$
 P_{M_n} =
 \begin{bmatrix}
-e^{(ik_{M_n} - \alpha_{M_n}) d_{M_n}} & 0 \\
-0 & e^{-(ik_{M_n} - \alpha_{M_n}) d_{M_n}}
+e^{(ik_{M_n} + \alpha_{M_n}) d_{M_n}} & 0 \\
+0 & e^{-(ik_{M_n} + \alpha_{M_n}) d_{M_n}}
 \end{bmatrix}
 $$
 
 - $d_{M_n}$ is the layer thickness
-- $\alpha_{M_n}$ is the attenuation coefficient of the medium
+- $\alpha_{M_n} \geq 0$ is the attenuation coefficient of the medium (Np/m)
+- Sign convention: the code uses the NumPy FFT, $X(f) = \sum_n x_n e^{-i 2\pi f t_n}$, so a delay $\tau$ multiplies the spectrum by $e^{-i 2\pi f \tau}$. Since $P$ maps the *output* back to the *input* ($\psi_i = T \psi_f$), the forward entry must be $e^{+(ik+\alpha)d}$. The transmission $1/T_{11}$ then contains $e^{-ikd}$ (a delay of $d/c$) and $e^{-\alpha d}$ (a decay). With $(ik - \alpha)$, a positive attenuation would amplify the transmitted wave. Feiler et al. use the opposite time convention, which is why their sign differs.
 - $c_{M_n}$ is the speed of sound through the medium
 - $k_{M_n}$ is the wavenumber defined as:
 
@@ -73,6 +74,8 @@ $$
 \psi_{fl} \end{bmatrix}
 $$
 
+For half-spaces, $P_{M_0}$ is replaced by the half-space phase matrix $\Phi$ and $P_{M_4}$ by the identity ($d = 0$). See [Half-space phase shift](#half-space-phase-shift).
+
 **Boundary conditions:**
 
 - $\psi_{ir}$ is our input wave as a numpy array.
@@ -112,6 +115,44 @@ $$
 $$
 \psi_{il} = \frac{T_{21}}{T_{11}} \psi_{ir}
 $$
+
+### Energy conservation
+
+$R$ and $T$ are ratios of *pressure* amplitudes. The intensity of a plane wave is $p^2 / (2Z)$, so for a lossless stack:
+
+$$
+|R|^2 + \frac{Z_{M_0}}{Z_{M_4}} |T|^2 = 1
+$$
+
+The impedance ratio of the input and output media is required. $|R|^2 + |T|^2 \neq 1$ whenever $Z_{M_0} \neq Z_{M_4}$, which explains the power mismatch seen in `SS_echo_model.ipynb` without it. With attenuation, the left-hand side is smaller than 1. See `TransferMatrixModel.energy_check()`.
+
+### Half-space phase shift
+
+$M_0$ is a half-space, so it has no meaningful thickness. Its propagation matrix $P_{M_0}$ is replaced by a phase matrix with a fitted phase:
+
+$$
+\Phi =
+\begin{bmatrix}
+e^{i\theta(f)} & 0 \\
+0 & e^{-i\theta(f)}
+\end{bmatrix},
+\qquad
+\theta(f) = \phi_0 + 2\pi f \tau_0,
+\qquad
+T = \Phi \, D_{M_0M_1} P_{M_1} \cdots D_{M_3M_4}
+$$
+
+- $\phi_0$ is a constant phase (the transducer face and couplant) and $\tau_0$ is a delay (the position of the reference plane).
+- This multiplies $T_{11}$ by $e^{i\theta}$ and $T_{21}$ by $e^{-i\theta}$, so
+
+$$
+T(f) \rightarrow e^{-i\theta} \, T(f), \qquad R(f) \rightarrow e^{-2i\theta} \, R(f)
+$$
+
+- Transmission and reflection pick up the phase with different powers. It is therefore *not* absorbed by the phase of the input pulse, and has to be fitted separately: one $(\phi_0, \tau_0)$ per direction (forward/reverse input transducer), shared by all sweep points.
+- It is constrained only where both the transmitted and reflected signals are measured. $\tau_0$ is nearly degenerate with the pulse arrival time, so by default only $\phi_0$ is fitted.
+- For the same reason the output half-space $M_4$ contributes no propagation matrix ($d_{M_4} = 0$). Its phase would only shift the transmission and is absorbed by the pulse phase.
+- In code: `TransferMatrixModel(half_space_phase=..., half_space_delay=...)`. `TMMFitter(fit_half_space_phase=True, fit_half_space_delay=False)` fits it.
 
 ### Multi-frequency input
 
@@ -247,7 +288,7 @@ $$
 $$
 \hat{f_1}(\omega)
 = e^{-\frac{\omega^2\sigma^2}{2}} \sqrt{2}\sigma \int_{-\infty}^{\infty} e^{-x^2} \ dx
-= \sqrt{2\pi}\\sigma\ e^{-\frac{\omega^2\sigma^2}{2}}
+= \sqrt{2\pi}\sigma\ e^{-\frac{\omega^2\sigma^2}{2}}
 $$
 
 ### Cosine
@@ -270,7 +311,7 @@ Using the definition of the Dirac delta $\int_{-\infty}^{\infty} e^{-ikt} \ dt =
 
 $$
 \hat{f_2}(\omega) = \frac{2\pi\delta(\omega - \omega_0) + 2\pi\delta(\omega + \omega_0)}{2}
-= \pi \left\[ \delta(\omega - \omega_0) + \delta(\omega + \omega_0) \right\]
+= \pi \left[ \delta(\omega - \omega_0) + \delta(\omega + \omega_0) \right ]
 $$
 
 ### Convolution
@@ -278,83 +319,13 @@ $$
 $$
 \hat{f}(\omega)
 = \frac{1}{2\pi} \left( \hat{f_1} \ast \hat{f_2} \right)(\omega)
-= \frac{1}{2\pi} \left( \sqrt{2\pi}\\sigma\ e^{-\frac{\omega^2\sigma^2}{2}} \ast \pi \left\[ \delta(\omega - \omega_0) + \delta(\omega + \omega_0) \right\] \right)
+= \frac{1}{2\pi} \left( \sqrt{2\pi}\sigma\ e^{-\frac{\omega^2\sigma^2}{2}} \ast \pi \left[ \delta(\omega - \omega_0) + \delta(\omega + \omega_0) \right] \right)
 $$
 
 $$
-\hat{f}(\omega) = \sqrt{\frac{\pi}{2}}\\sigma \left( e^{-\frac{(\omega - \omega_0)^2\sigma^2}{2}} + e^{-\frac{(\omega + \omega_0)^2\sigma^2}{2}} \right)
+\hat{f}(\omega) = \sqrt{\frac{\pi}{2}}\sigma \left( e^{-\frac{(\omega - \omega_0)^2\sigma^2}{2}} + e^{-\frac{(\omega + \omega_0)^2\sigma^2}{2}} \right)
 $$
 
 - The FT of the real Morlet is two Gaussians located at $\pm\omega_0$ the transducer frequency.
-- The peak height scales the original amplitude by $\sqrt{\pi/2}\\sigma$.
-- The new standard deviation is $1/\sigma$.
-
-## MISC: revisit the proofs
-
-Attempt at doing the convolution directly (needs checking see notes):
-
-$$
-\hat{f}(\omega) = \frac{1}{2\pi} \left( \hat{f_1} \ast \hat{f_2} \right)(\omega)
-= \frac{1}{2\pi} \int_{-\infty}^{\infty} f_1(\tau) f_2(t - \tau) \ d\tau
-$$
-
-$$
-\hat{f}(\omega) = \frac{1}{2\pi} \int_{-\infty}^{\infty} e^{-\frac{\tau^2}{2\sigma^2}} \cos(\omega_0 (t - \tau)) \ d\tau
-$$
-
-Euler's formula:
-
-$$
-\cos(\omega_0 (t - \tau)) = \frac{e^{i\omega_0 (t - \tau)} + e^{-i\omega_0 (t - \tau)}}{2}
-$$
-
-Expand and factor constants:
-
-$$
-\hat{f}(\omega) = 
-\frac{1}{4\pi} \int_{-\infty}^{\infty} e^{-\frac{\tau^2}{2\sigma^2}} e^{i\omega_0 (t - \tau)} \ d\tau + 
-\frac{1}{4\pi} \int_{-\infty}^{\infty} e^{-\frac{\tau^2}{2\sigma^2}} e^{-i\omega_0 (t - \tau)} \ d\tau
-$$
-
-$$
-\hat{f}(\omega) = 
-\frac{e^{i\omega_0 t}}{4\pi} \int_{-\infty}^{\infty} e^{-\left( \frac{\tau^2}{2\sigma^2} + i\omega_0 \tau \right)} d\tau + 
-\frac{e^{-i\omega_0 t}}{4\pi} \int_{-\infty}^{\infty} e^{-\left( \frac{\tau^2}{2\sigma^2} - i\omega_0 \tau \right)} d\tau
-$$
-
-Complete the square:
-
-$$
-a = \frac{\tau}{\sqrt{2}\sigma} \qquad 2ab = \pm i\omega_0 \tau \;\rightarrow\; b = \pm i\omega_0 \sigma / \sqrt{2} \qquad b^2 = -\frac{\omega_0^2\sigma^2}{2}
-$$
-
-(The original draft had $b = \pm i\omega_0\sqrt{2}\sigma$ and $b^2 = \mp 2\omega_0^2\sigma^2$ which does not follow from $2ab = \pm i\omega_0\tau$.)
-
-Original draft continuation kept for reference:
-
-$$
-\hat{f}(\omega)
-= \frac{e^{i\omega_0 t} e^{2\omega_0^2\sigma^2}}{4\pi} \int_{-\infty}^{\infty} e^{-\left( \frac{\tau}{\sqrt{2}\sigma} + i\omega_0\sqrt{2}\sigma \right)^2} d\tau + 
-\frac{e^{-i\omega_0 t} e^{-2\omega_0^2\sigma^2}}{4\pi} \int_{-\infty}^{\infty} e^{-\left( \frac{\tau}{\sqrt{2}\sigma} - i\omega_0\sqrt{2}\sigma \right)^2} d\tau
-$$
-
-$$
-\hat{f}(\omega)
-= \frac{\sigma}{2\sqrt{2\pi}} \left( e^{i\omega_0 t + 2\omega_0^2\sigma^2} + e^{-\left( i\omega_0 t + 2\omega_0^2\sigma^2 \right)} \right)
-= \frac{\sigma}{\sqrt{2\pi}} \cosh\!\left( i\omega_0 t + 2\omega_0^2\sigma^2 \right)
-$$
-
-## Misc
-
-**Note: this is wrong since the reflected waves are already interacting in the first part. Needs testing.**
-
-TODO (not in the paper verify): reflection off the back wall (between materials $M_2$ and $M_3$) can be written as:
-
-$$
-\begin{bmatrix} \psi_{ir} \\ 
-\psi_{il} \end{bmatrix}
-= P_{M_0} D_{M_0M_1} P_{M_1} D_{M_1M_2} P_{M_2} D_{M_2M_3} P_{M_3} D_{M_3M_4}
-P_{M_3} D_{M_3M_2} P_{M_2} D_{M_2M_1} P_{M_1} D_{M_1M_0} P_{M_0}
-\begin{bmatrix} \psi_{fr} \\ 
-\psi_{fl} \end{bmatrix}
-$$
+- The peak height scales the original amplitude by $\sqrt{\pi/2}\sigma$.
+- The new standard deviation is $1/\sigma$ in angular frequency (rad/s), i.e. $1/(2\pi\sigma)$ in Hz.

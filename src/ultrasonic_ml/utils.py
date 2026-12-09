@@ -1,8 +1,11 @@
+"""General utilities: profiling, tensor conversion, nested-dict inspection, video to GIF conversion and JSON encoding."""
 import numpy as np
 import time
 from functools import wraps
 import sys
 import json
+
+import h5py
 
 from moviepy import VideoFileClip
 from moviepy.video.fx import Resize, MultiplySpeed
@@ -22,20 +25,21 @@ def profile(func):
     function
         A wrapper function that measures the execution time of the original function and prints it.
         
-    Usage
-    -----
-    ```
-    @profile
-    def my_function():
-        # Function implementation
-    
-    >>> my_function()
-    my_function took 0.1234 seconds
-    ```
+    Examples
+    --------
+    ::
+
+        @profile
+        def my_function():
+            # Function implementation
+
+        >>> my_function()
+        my_function took 0.1234 seconds
     '''
     
     @wraps(func)
     def wrapper(*args, **kwargs):
+        """Call `func`, print its execution time, and return its result."""
         start_time = time.time()
         result = func(*args, **kwargs)
         end_time = time.time()
@@ -48,7 +52,15 @@ def tensor_to_numpy(tensor):
     return tensor.detach().cpu().numpy()
 
 def display_dict_tree(data, indent=0):
-    """Display the tree structure of the pickle file with indentation for nested items."""
+    """Display the tree structure of the pickle file with indentation for nested items.
+
+    Parameters
+    ----------
+    data : dict
+        The (nested) dictionary to display.
+    indent : int, optional
+        The current nesting level, by default 0. Each level is printed with a "--" prefix.
+    """
     tab = "--" * indent
     for key, value in data.items():
         if isinstance(value, dict):
@@ -97,19 +109,11 @@ def convert_mov_to_gif(input_path, output_path, target_fps=12, scale_factor=0.5)
     --------
     None
     
-    Usage:
-    ------
-    ```
-    >>> input_video = "/Users/xz498/Library/Mobile Documents/com~apple~QuickTimePlayerX/Documents/trimmed scan hilber.mov"    # Replace with your MP4 filename
-    >>> output_gif = "./UT_scan_viewer.gif"    # Replace with your desired GIF filename
-    
-    >>> convert_mov_to_silent_fast_gif_v2(input_video, output_gif, target_fps=12, scale_factor=0.5) # Run the function
-    ```
-    input_video = "/Users/xz498/Library/Mobile Documents/com~apple~QuickTimePlayerX/Documents/trimmed scan hilber.mov"    # Replace with your MP4 filename
-    output_gif = "./UT_scan_viewer.gif"    # Replace with your desired GIF filename
+    Examples
+    --------
+    ::
 
-    # Run the function
-    convert_mov_to_silent_fast_gif_v2(input_video, output_gif, target_fps=12, scale_factor=0.5)
+        >>> convert_mov_to_gif("input.mov", "./UT_scan_viewer.gif", target_fps=12, scale_factor=0.5)
 
     """
     print(f"Loading {input_path}...")
@@ -130,16 +134,63 @@ def convert_mov_to_gif(input_path, output_path, target_fps=12, scale_factor=0.5)
     print(f"Writing fast, silent GIF to {output_path} at {target_fps} FPS...")
     
     # 3. Write out the GIF
-    fast_clip.write_gif(output_path, fps=target_fps)
+    fast_clip.write_gif(output_path, fps=target_fps)  # type: ignore[attr-defined]
     
     # Close resources
     fast_clip.close()
     clip.close()
     print("Conversion complete!")
-    
+
+def print_h5_schema(h5, tab: str = '') -> None:
+    '''Recursively print the schema of any HDF5 file or group.
+    Recurses by its own (module-level) name, so it works from any script once imported.
+
+    Parameters
+    ----------
+    h5 : str | os.PathLike | h5py.Group
+        Path to an HDF5 file (opened read-only, header and print options applied) or an open h5py File/Group.
+    tab : str, optional
+        The tab spacing for the schema print, by default ''.
+
+    Examples
+    --------
+    ::
+
+        >>> print_h5_schema('scan.h5')
+    '''
+    if not isinstance(h5, h5py.Group): # a path: open it, print the header, then recurse into the open file
+        with h5py.File(h5, 'r') as f, np.printoptions(precision=2, threshold=10, edgeitems=1):
+            print(f)
+            print_h5_schema(f)
+        return
+
+    for name, obj in h5.items():
+        if isinstance(obj, h5py.Dataset):
+            size_mb = obj.id.get_storage_size() / 2**20
+            print(f"{tab}|--{obj} [{size_mb:.2f} MB]")
+            for k, v in obj.attrs.items():
+                print(f"{tab}|  |--'{k}': {v}" + (f"  <{v.dtype}, shape={v.shape}>" if hasattr(v, 'dtype') else ''))
+        else:
+            print(f"{tab}|")
+            print(f"{tab}|--{obj}")
+        if isinstance(obj, h5py.Group):
+            print_h5_schema(obj, tab + '|  ')
+
 class NumpyEncoder(json.JSONEncoder):
     '''A helper tool to handle numpy types when converting to JSON.'''
     def default(self, obj):
+        """Convert numpy arrays to lists, otherwise defer to the default JSON encoder.
+
+        Parameters
+        ----------
+        obj : Any
+            The object to encode.
+
+        Returns
+        -------
+        Any
+            A JSON serializable version of `obj`.
+        """
         if isinstance(obj, np.ndarray):
             return obj.tolist()
         return super().default(obj)

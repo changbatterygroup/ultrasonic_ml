@@ -1,9 +1,24 @@
+"""Thin wrapper around the SQLite files written by the ultrasonic acquisition software."""
 from typing import Any   
 from pathlib import Path
 import io
 import sqlite3
 import numpy as np
+import ast 
 
+def get_sqlite_type(val: Any) -> str:
+    """Determine the SQLite type for a given Python value."""
+    if isinstance(val, (float, np.floating)):
+        return "REAL"
+    elif isinstance(val, (bool, int, np.integer)):
+        return "INTEGER"
+    elif isinstance(val, (bytes, bytearray, memoryview, np.ndarray)):
+        return "BLOB"
+    elif isinstance(val, str):
+        return "TEXT"
+    else:
+        return "NULL"
+    
 class AcousticSQlite: 
     """Base class for SQLite acoustics data and analysis."""
 
@@ -35,6 +50,7 @@ class AcousticSQlite:
         self.waveform_columns = self.get_waveform_columns()
         self.parameters = self.get_sqlite_parameters()
         self.initialize_frequency_parameters()
+        if self.parameters['experiment']=='sweep': self.store_swept_parameters()
 
     # -------------------------------------------------------------------------
     # Database
@@ -169,7 +185,7 @@ class AcousticSQlite:
         return result[0]
 
     # -------------------------------------------------------------------------
-    # Parameters
+    # parameters table
     # -------------------------------------------------------------------------
 
     def get_sqlite_parameters(self) -> dict[str, Any]:
@@ -211,7 +227,7 @@ class AcousticSQlite:
         self.parameters.update({k: v for k, v in values.items() if v is not None})
 
     # -------------------------------------------------------------------------
-    # Raw Waveforms
+    # acoustics table
     # -------------------------------------------------------------------------
 
     def store_acoustics_values(self, collection_index: int, column: str, value: Any) -> None:
@@ -233,8 +249,12 @@ class AcousticSQlite:
 
         Parameters
         ----------
-        collection_index : int
-            The index of the collection.
+        collection_index : list[int]
+            The indices of the collections (one per value).
+        column : str
+            The name of the column to store the values in.
+        value : list[Any]
+            The values to store. Numpy arrays are serialized to BLOBs.
         """
         if isinstance(value, np.ndarray):
             value = self.serialize_array(value)
@@ -323,6 +343,29 @@ class AcousticSQlite:
         query = f"SELECT COUNT(*) FROM {self._quote(self.acoustics_table)}"
         return int(self.connection.execute(query).fetchone()[0])
 
+    def store_swept_parameters(self) -> None:
+        """Store a swept parameter in the parameters table.
+
+        Parameters
+        ----------
+        parameter_name : str
+            The name of the swept parameter.
+        values : list[Any]
+            The values of the swept parameter.
+        """
+        start = 0
+        total_rows = self.get_acquisition_count()   
+        sweepParams = ast.literal_eval(self.parameters['sweepParams'])
+
+        for k, v in sweepParams.items():
+            self._add_column(column=k, table=self.acoustics_table, type=get_sqlite_type(v[0]))
+            stop = start + len(v)
+            self.store_acoustics_values_batch(collection_index=range(total_rows), 
+                                              column=k, 
+                                              value=[self.parameters[k],]*total_rows)
+            self.store_acoustics_values_batch(collection_index=range(start, stop), column=k, value=v)
+            start = stop
+
     # -------------------------------------------------------------------------
     # Serialization
     # -------------------------------------------------------------------------
@@ -400,6 +443,10 @@ class AcousticSQlite:
         ----------
         column : str
             The name of the column to add.
+        table : str
+            The name of the table to add the column to.
+        type : str, optional
+            The SQLite type of the column, by default 'REAL'.
         """
             
         if column not in self.get_columns(table):
