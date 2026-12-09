@@ -84,8 +84,7 @@ Groups:
 | `config_metadata` | `setup_parameters` | JSON of the merged parameters (`{'value', 'unit', ...}`), plus `source_files`, `offsets`, `varying_parameters` (differ between files), `swept_parameters` (differ between rows, e.g. sweeps; their `'value'` is only the base value and is tagged `'swept': True`), `alignment` |
 | `indexed_parameters/` | `write_indexed_parameters` | One value per record or position: `file_index`, `row_in_file`, `valid`, `time_collected`, `collection_index`, `X`/`Z` (scans), swept values (sweeps), parameters that differ between files |
 | `raw_data/` | `sqlite_to_h5` | `waveforms`, `hilbert`. NaN where a file has no data (e.g. an incomplete scan) |
-| `preprocessed_data/` | `write_preprocessed_data` | Filtered `waveforms`, `hilbert`. Filter settings in the attributes |
-| `first_break_aligned/` | `write_first_break_aligned_data` | Waveforms aligned on their first break |
+| `preprocessed_data/` | `write_preprocessed_data` | Filtered `waveforms`, `hilbert`. With `align_first_break=True` the channels are shifted to line up their first breaks and cut to a common length. Filter settings, `align_first_break` and `rollbacks` in the attributes |
 | `<group>/tof`, `amplitude`, `x_corr`, `fft_data`, `cwt` | `write_tof_data`, ... | Analysis results, in the group they were computed from |
 
 Time and frequency axes are stored as attributes (`time_array` in ns, `freq_array` in Hz) of each dataset.

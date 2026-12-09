@@ -6,3 +6,4 @@ SAM examples
     :titlesonly:
 
     h5_workflow <h5_workflow>
+    h5_workflow_topsound <h5_workflow_topsound>

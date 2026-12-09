@@ -1,0 +1,57 @@
+# Build the Sphinx docs and publish them on GitHub Pages.
+# One-time setup on GitHub: Settings -> Pages -> Build and deployment -> Source: "GitHub Actions".
+name: docs
+
+on:
+  push:
+    branches: [hdf5_format]     # branch(es) that publish the docs
+  workflow_dispatch:            # manual run from the Actions tab
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:                    # a new push cancels an older deploy still in progress
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies (torch is mocked in conf.py, so it is skipped)
+        run: |
+          grep -viE '^\s*torch\b' requirements.txt > /tmp/requirements-docs.txt
+          pip install -r /tmp/requirements-docs.txt -r docs/requirements.txt
+
+      - name: Build docs
+        # Notebooks are rendered from their saved outputs (not run). If the full build fails,
+        # rebuild without the notebooks so the API reference is still published.
+        run: |
+          if ! sphinx-build -M html docs/source docs/build; then
+            echo "::warning::Full docs build failed, rebuilding without the example notebooks"
+            rm -rf docs/build
+            DOCS_SKIP_NOTEBOOKS=1 sphinx-build -M html docs/source docs/build
+          fi
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs/build/html
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

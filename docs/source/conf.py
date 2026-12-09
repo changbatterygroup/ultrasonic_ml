@@ -42,6 +42,10 @@ extensions = [
 exclude_patterns = ['**/.ipynb_checkpoints', '**/.env', '**/.DS_Store',
                     'examples/gradient/temp_sensor_test.ipynb']    # no markdown title cell yet; Sphinx needs one to link it
 
+# DOCS_SKIP_NOTEBOOKS=1 builds the API reference only (fallback in .github/workflows/docs.yml if the notebooks fail)
+SKIP_NOTEBOOKS = os.environ.get('DOCS_SKIP_NOTEBOOKS', '') not in ('', '0')
+if SKIP_NOTEBOOKS: exclude_patterns.append('examples/**')
+
 # -- API documentation (autodoc / autosummary / napoleon) --------------------
 
 autosummary_generate = True     # write the API stub pages into source/api/ on every build
@@ -66,12 +70,15 @@ autodoc_mock_imports = [
     'sklearn',      # gradient_helpers.py, data/datasets.py
     'ipywidgets',   # gradient_helpers.py
     'plotly',       # gradient_helpers.py
+    'torch',        # models/tmm.py, models/tmm_fitter.py, data/datasets.py. Large install, not needed for the docs
     'src',          # data/datasets.py uses the legacy `from src.utils import ...`
 ]
 
 # -- Notebooks and markdown (myst-nb) ----------------------------------------
 
 nb_execution_mode = 'off'   # render the saved outputs. "auto" or "cache" to re-run notebooks on build
+nb_execution_raise_on_error = False     # if execution is turned on, a failing notebook only warns
+nb_execution_allow_errors = True        # and cells that raise keep their error output
 myst_enable_extensions = ['dollarmath', 'amsmath']
 myst_heading_anchors = 3
 # holoviews / bokeh / widget outputs have no static rendering; myst-nb falls back to the next mime type

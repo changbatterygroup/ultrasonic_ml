@@ -3,3 +3,4 @@ sphinx
 furo
 myst-nb
 sphinx-autobuild
+pandas           # imported by gradient_helpers and pressure_datasets (not in ../requirements.txt)
