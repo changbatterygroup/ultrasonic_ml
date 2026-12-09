@@ -78,8 +78,9 @@ class AcousticViewer(param.Parameterized):
     '''Base viewer: owns the read-only HDF5 handle, the sample axes of every dataset in from_group, the byte-bounded
     caches, and the plots of one position (line plots, scalograms).
 
-    Every dataset in from_group is shaped (n_waveforms, *position, ...), where the position axes are named by the
-    child class in POSITION, e.g. ('x_idx', 'z_idx') for a scan or ('sweep_idx',) for a sweep. By number of axes:
+    Every dataset in from_group is shaped ``(n_waveforms, *position, ...)``, where the position axes are named by the
+    child class in POSITION, e.g. ('x_idx', 'z_idx') for a scan or ('sweep_idx',) for a sweep. By number of axes::
+
         (W, *position)                     map   (tof, amplitude)
         (W, *position, samples)            trace (waveforms, hilbert, x_corr, fft_data)
         (W, *position, scales, samples)    cwt
@@ -98,7 +99,7 @@ class AcousticViewer(param.Parameterized):
     # -------------------------------------------------------------------------
 
     def __init__(self, db, from_group='preprocessed_data', crop=None, width=600, height=200, max_scalogram_cols=2000,
-                 trace_cache_mb=512, slice_cache_mb=256, **params):
+                 trace_cache_mb=512, slice_cache_mb=256, separate_axes_ratio=5.0, **params):
         '''
         Parameters
         ----------
@@ -114,6 +115,9 @@ class AcousticViewer(param.Parameterized):
             Scalograms are max-pooled along time to at most this many columns before display.
         trace_cache_mb, slice_cache_mb : int
             Memory budgets for cached per-position traces and per-sample slices.
+        separate_axes_ratio : float | None
+            Amplitude/magnitude line plots give each channel its own y-axis when the channels' typical peak
+            magnitudes differ by more than this factor (see `_channel_scales`). None to always share one axis.
         '''
         super().__init__(**params)
         self.db = db
@@ -121,6 +125,7 @@ class AcousticViewer(param.Parameterized):
         self.crop = crop
         self.width, self.height = width, height
         self.max_scalogram_cols = max_scalogram_cols
+        self.separate_axes_ratio = separate_axes_ratio
         self.labels = list(db.parameters['waveform_labels'])
         self.palette = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd', '#8c564b']
 
@@ -298,7 +303,7 @@ class AcousticViewer(param.Parameterized):
         return info['dset'][:, *(int(p) for p in position), :, info['sl']]
 
     def get_slice(self, name: str, s: int = 0, k: int = 0) -> np.ndarray:
-        '''(n_waveforms, *position) values at sample s (and CWT scale k) of every position; whole map for maps.
+        '''``(n_waveforms, *position)`` values at sample s (and CWT scale k) of every position; whole map for maps.
 
         Parameters
         ----------
@@ -343,6 +348,14 @@ class AcousticViewer(param.Parameterized):
     def _position_label(self) -> str:
         '''Hook: describe the selected position for plot titles, e.g. '(X, Z) = (1, 2) mm'.'''
         return str(self._position())
+
+    @staticmethod
+    def _frame_clim(values: np.ndarray) -> tuple:
+        '''(min, max) of the finite values, used as the colour range of one frame; (0, 1) if there are none.'''
+        finite = np.asarray(values)[np.isfinite(values)]
+        if not finite.size: return (0.0, 1.0)
+        lo, hi = float(finite.min()), float(finite.max())
+        return (lo, hi) if lo < hi else (lo - 0.5, hi + 0.5)
 
     @staticmethod
     def _robust_ylim(values: np.ndarray):
@@ -419,8 +432,80 @@ class AcousticViewer(param.Parameterized):
                     dict(ylabel='Inst. phase (rad)', curves=[('', np.angle, 'solid')])]
         return [dict(ylabel='Amplitude', curves=[('', np.asarray, 'solid')])]
 
+    def _channel_scales(self, name: str, fn, n_positions: int = 16) -> np.ndarray:
+        '''Typical peak magnitude of each channel: the median over up to `n_positions` evenly spread positions of
+        max |fn(trace)|. Used to decide whether channels need their own y-axes.
+
+        Parameters
+        ----------
+        name : str
+            Dataset name in from_group.
+        fn : callable
+            The curve transform, e.g. np.asarray or np.abs.
+        n_positions : int, optional
+            Number of positions to sample, by default 16.
+
+        Returns
+        -------
+        np.ndarray
+            One magnitude per channel (NaN if a channel has no data at the sampled positions).
+        '''
+        shape = self.info[name]['dset'].shape[1:1 + len(self.POSITION)]
+        flat = np.unique(np.linspace(0, math.prod(shape) - 1, min(n_positions, math.prod(shape))).astype(int))
+        peaks = []
+        for i in flat:
+            traces = np.abs(fn(self.get_trace(name, *np.unravel_index(i, shape))))
+            peaks.append([np.nanmax(t) if np.isfinite(t).any() else np.nan for t in traces])
+        with np.errstate(all='ignore'): return np.nanmedian(np.array(peaks, dtype=float), axis=0)
+
+    def _separate_axes(self, name: str, spec: dict) -> bool:
+        '''True if this line plot should give each channel its own y-axis: amplitude/magnitude plots (not phase or group
+        delay) whose channels' typical peaks (see `_channel_scales`) differ by more than `separate_axes_ratio`.'''
+        if self.separate_axes_ratio is None or len(self.labels) < 2: return False
+        if not spec['ylabel'].startswith(('Amplitude', 'Magnitude')): return False
+        scales = self._channel_scales(name, spec['curves'][-1][1]) # last curve, e.g. |h| for complex data
+        scales = scales[np.isfinite(scales) & (scales > 0)]
+        return bool(len(scales) > 1 and scales.max() / scales.min() > self.separate_axes_ratio)
+
+    def _line_yranges(self, name: str, spec: dict, n_positions: int = 16) -> list[tuple]:
+        '''Fixed y range of each channel's curves, over up to `n_positions` evenly spread positions: min/max with 5 %
+        padding, or 1-99 percentiles for robust specs. Fixed ranges (instead of framewise) keep the zoom when clicking.
+
+        Parameters
+        ----------
+        name : str
+            Dataset name in from_group.
+        spec : dict
+            One spec from `_line_specs`.
+        n_positions : int, optional
+            Number of positions to sample, by default 16.
+
+        Returns
+        -------
+        list[tuple]
+            (lo, hi) per channel, (None, None) if a channel has no finite values.
+        '''
+        shape = self.info[name]['dset'].shape[1:1 + len(self.POSITION)]
+        flat = np.unique(np.linspace(0, math.prod(shape) - 1, min(n_positions, math.prod(shape))).astype(int))
+        values = [[] for _ in self.labels]
+        for i in flat:
+            for w, trace in enumerate(self.get_trace(name, *np.unravel_index(i, shape))):
+                for _, fn, _ in spec['curves']:
+                    y = np.asarray(fn(trace), dtype=float)
+                    values[w].append(y[np.isfinite(y)])
+        ranges = []
+        for v in values:
+            v = np.concatenate(v) if v else np.array([])
+            if not v.size: ranges.append((None, None)); continue
+            if spec.get('robust'): ranges.append(self._robust_ylim(v)); continue
+            lo, hi = float(v.min()), float(v.max())
+            pad = max((hi - lo) * 0.05, 1e-12)
+            ranges.append((lo - pad, hi + pad))
+        return ranges
+
     def build_line_plot(self, name: str, spec: dict):
         '''All channels overlaid at the selected position, with a marker at the selected sample; click to select it.
+        Channels of very different magnitude get their own y-axis (see `_separate_axes`).
 
         Parameters
         ----------
@@ -433,27 +518,36 @@ class AcousticViewer(param.Parameterized):
         axis = info['axis']
         kdim = hv.Dimension('sample', label=info['axis_label'])
         vdim = hv.Dimension(spec['ylabel'].split(' (')[0].replace(' ', '_').replace('.', ''), label=spec['ylabel'])
+        separate = self._separate_axes(name, spec)
+        # fixed y ranges (not framewise) so zooming survives clicks
+        yranges = self._line_yranges(name, spec)
+        finite = [r for r in yranges if r[0] is not None]
+        vdim = vdim.clone(range=(min(r[0] for r in finite), max(r[1] for r in finite)) if finite else (None, None))
+        # one value dimension per channel -> one y-axis per channel with multi_y
+        vdims = [vdim.clone(f'{vdim.name}_{w}', label=f"{spec['ylabel']}, {label}", range=yranges[w])
+                 for w, label in enumerate(self.labels)] if separate else None
 
         def render(**position):
             '''Curves of every channel at the selected position.'''
             traces = self.get_trace(name, *(position[p] for p in self.POSITION))
             ys = [[fn(trace) for _, fn, _ in spec['curves']] for trace in traces]
-            vd = vdim
-            if spec.get('robust'): # per-frame y range; a Dimension range survives overlaying, unlike an ylim opt
-                vd = vdim.clone(range=self._robust_ylim(np.concatenate([y[np.isfinite(y)] for row in ys for y in row])))
+            vd = vdim # a Dimension range survives overlaying, unlike an ylim opt
             curves = []
             for w, trace in enumerate(traces):
                 color = self.palette[w % len(self.palette)]
                 for (suffix, _, dash), y in zip(spec['curves'], ys[w]):
-                    curves.append(hv.Curve((axis, y), kdims=[kdim], vdims=[vd], label=f"{self.labels[w]}{suffix}")
-                                  .opts(color=color, line_dash=dash, alpha=0.8, framewise=True))
+                    curves.append(hv.Curve((axis, y), kdims=[kdim], vdims=[vdims[w] if separate else vd], label=f"{self.labels[w]}{suffix}")
+                                  .opts(color=color, line_dash=dash, alpha=0.8))
             return hv.Overlay(curves).relabel(f"{name}: {spec['ylabel']} at {self._position_label()}")
 
         curves = hv.DynamicMap(render, streams=[streams.Params(self, list(self.POSITION))])
-        marker = hv.DynamicMap(lambda s_idx, x=None, y=None: hv.VLine(axis[min(s_idx, len(axis) - 1)]).opts(color='red', line_width=2),
+        # with separate axes the marker is tied to the first channel's axis, otherwise it would add an empty 'y' axis
+        marker_kdims = [kdim, vdims[0]] if separate else None
+        marker = hv.DynamicMap(lambda s_idx, x=None, y=None: hv.VLine(axis[min(s_idx, len(axis) - 1)], **({'kdims': marker_kdims} if separate else {})).opts(color='red', line_width=2),
                                streams=[streams.Params(self, ['s_idx']), self._tap(self._setter_s(name))])
         # plot-level options must go on the combined overlay; options on the inner Overlay are dropped when combining
-        return (curves * marker).opts(legend_position='right', frame_width=self.width, frame_height=self.height, framewise=True)
+        return (curves * marker).opts(legend_position='right', frame_width=self.width, frame_height=self.height,
+                                      multi_y=separate) # not framewise: keep the zoom when clicking
 
     # -------------------------------------------------------------------------
     # CWT Scalograms at the selected position
@@ -503,8 +597,8 @@ class AcousticViewer(param.Parameterized):
                 """ )
         kdims = [hv.Dimension('t', label=info['axis_label']), hv.Dimension('scale', label='Frequency (MHz)')]
 
-        def render(**position):
-            '''Pooled scalogram of channel w at the selected position.'''
+        def render(auto=True, lo=0.0, hi=1.0, **position):
+            '''Pooled scalogram of channel w at the selected position; colour range (lo, hi) unless `auto`.'''
             pooled, block = self._pooled_scalogram(name, *(position[p] for p in self.POSITION))
             img = pooled[w][::-1] # rows top -> bottom = last scale index -> first
             t0 = axis[0] - dt / 2
@@ -512,7 +606,8 @@ class AcousticViewer(param.Parameterized):
                             kdims=kdims, vdims=['|cwt|']).opts(
                 title=f"{self.labels[w]} scalogram at {self._position_label()}",
                 cmap='Viridis', colorbar=True, frame_width=self.width, frame_height=self.height, yformatter=freq_formatter,
-                tools=['tap', 'hover'], framewise=True,
+                tools=['tap', 'hover'], # colour per frame or manual, axes fixed (keeps the zoom)
+                clim=self._frame_clim(img) if auto or lo is None or hi is None or not lo < hi else (lo, hi),
             )
 
         def cursor(s_idx, k_idx, x=None, y=None):
@@ -520,7 +615,8 @@ class AcousticViewer(param.Parameterized):
             style = dict(color='white', line_dash='dashed', line_width=1.5)
             return hv.VLine(axis[min(s_idx, len(axis) - 1)]).opts(**style) * hv.HLine(k_idx).opts(**style)
 
-        image = hv.DynamicMap(render, streams=[streams.Params(self, list(self.POSITION))])
+        clim_streams = [streams.Params(widget, ['value'], rename={'value': key}) for key, widget in self.scalogram_clim_widgets[w].items()]
+        image = hv.DynamicMap(render, streams=[streams.Params(self, list(self.POSITION))] + clim_streams)
         plot = image * hv.DynamicMap(cursor, streams=[streams.Params(self, ['s_idx', 'k_idx']), self._tap(self._setter_sk(name))])
         return plot
 
@@ -599,7 +695,8 @@ class AcousticScanViewer(AcousticViewer):
     # Magic Methods
     # -------------------------------------------------------------------------
 
-    def __init__(self, db, from_group='preprocessed_data', aspect_ratio=10, crop=None, max_scalogram_cols=2000, **params):
+    def __init__(self, db, from_group='preprocessed_data', aspect_ratio=10, crop=None, max_scalogram_cols=2000,
+                 transducer_diameter: float = 0.0, **params):
         '''
         Parameters
         ----------
@@ -613,11 +710,14 @@ class AcousticScanViewer(AcousticViewer):
             [start, stop] sample indices kept on frequency axes (fft_data).
         max_scalogram_cols : int
             Scalograms are max-pooled along time to at most this many columns before display.
+        transducer_diameter : float
+            Transducer diameter (mm), drawn as an empty circle around the selected position. By default 0 (cross only).
         **params : dict
             Passed to `AcousticViewer.__init__` (e.g. trace_cache_mb, slice_cache_mb) and param.Parameterized.
         '''
         super().__init__(db, from_group=from_group, crop=crop, max_scalogram_cols=max_scalogram_cols, **params)
         self.aspect_ratio = aspect_ratio
+        self.transducer_diameter = float(transducer_diameter)
         self.x_axis, self.z_axis = self._spatial_axes()
         self.width = self.shape[1] * aspect_ratio            # data-area (frame) size shared by every plot, so images and
         self.height = max(self.shape[2] * aspect_ratio, 200) # line plots line up
@@ -625,6 +725,12 @@ class AcousticScanViewer(AcousticViewer):
         self.x_idx, self.z_idx = self.shape[1] // 2, self.shape[2] // 2
         self.s_idx = self._n_samples() // 2
         self.param.watch(self._on_dataset, 'dataset')
+        # per channel colour ranges of the spatial images and of the scalograms
+        self._clim_titles = {}
+        self.clim_widgets = [self._clim_widgets(w, lambda w=w: self._image_grid(self.dataset, w, self.s_idx, self.k_idx, self.component))
+                             for w in range(self.shape[0])]
+        self.scalogram_clim_widgets = [self._clim_widgets(w, lambda w=w: self._pooled_scalogram(self.dataset, *self._position())[0][w], 'scalogram')
+                                       for w in range(self.shape[0])]
 
     # -------------------------------------------------------------------------
     # Coordinate helpers
@@ -679,7 +785,8 @@ class AcousticScanViewer(AcousticViewer):
     # -------------------------------------------------------------------------
 
     def _crosshair(self, on_tap):
-        '''Dashed crosshair at the selected (x, z); separate DynamicMap so moving it never re-renders the image.
+        '''Cross at the selected (x, z), inside an empty circle of the transducer diameter (if > 0); separate DynamicMap
+        so moving it never re-renders the image.
         Also carries the plot's Tap stream, so a click only re-renders this cheap layer.
 
         Parameters
@@ -688,11 +795,58 @@ class AcousticScanViewer(AcousticViewer):
             Tap handler, called as on_tap(x, y).
         '''
         def render(x_idx, z_idx, x=None, y=None):
-            '''Draw the crosshair at the selected grid point.'''
+            '''Draw the cross (and transducer circle) at the selected grid point.'''
             x, z = self.x_axis[x_idx], self.z_axis[z_idx]
-            style = dict(color='white', line_dash='dashed', line_width=1.5)
-            return hv.VLine(x).opts(**style) * hv.HLine(z).opts(**style)
+            marker = hv.Points([(x, z)]).opts(marker='cross', size=14, color='white', line_width=2)
+            circle = hv.Ellipse(x, z, self.transducer_diameter).opts(color='white', line_width=1.5) # spec = diameter (mm)
+            return circle * marker
         return hv.DynamicMap(render, streams=[streams.Params(self, ['x_idx', 'z_idx']), self._tap(on_tap)])
+
+    def _image_grid(self, name: str, w: int, s_idx: int, k_idx: int, component: str) -> np.ndarray:
+        '''The (n_x, n_z) values of channel w shown in the spatial image, using the selected component for complex data.'''
+        info = self.info[name]
+        if info['axis'] is not None: s_idx = min(s_idx, len(info['axis']) - 1) # s_idx may belong to another dataset
+        grid = self.get_slice(name, s_idx, k_idx)[w]
+        return COMPONENTS[component](grid) if info['complex'] else grid
+
+    def _clim_group_width(self) -> int:
+        '''Width (px) of one channel's colour range controls: the image width (set by aspect_ratio), at least 300.'''
+        return max(self.width, 300)
+
+    def _clim_group(self, widgets: dict):
+        '''One channel's colour range controls: its label on top, then Auto, min and max.'''
+        return pn.Column(pn.pane.Markdown(f"**{self._clim_titles[id(widgets)]}**", margin=(0, 10)),
+                         pn.Row(widgets['auto'], widgets['lo'], widgets['hi']), width=self._clim_group_width(),
+                         margin=(0, 20, 0, 0)) # gap to the next channel's group
+
+    def _clim_widgets(self, w: int, current, name: str = '') -> dict:
+        '''Colour range controls of channel w: 'auto' checkbox (per-frame min/max) and 'lo'/'hi' limits.
+        Unticking 'auto' fills the limits with the range currently shown, so the plot does not jump.
+
+        Parameters
+        ----------
+        w : int
+            Waveform channel index.
+        current : callable
+            Returns the values currently shown, used to fill the limits.
+        name : str, optional
+            Prefix of the limit labels, e.g. 'scalogram'.
+        '''
+        # checkbox + two boxes + their margins (10 px per side each) fill the group
+        auto_w, margin = 60, 10
+        box = (self._clim_group_width() - auto_w - 6 * margin) // 2
+        widgets = dict(auto=pn.widgets.Checkbox(name='Auto', value=True, align='end', width=auto_w, margin=(5, margin)),
+                       lo=pn.widgets.FloatInput(name='min', value=0.0, width=box, margin=(5, margin), disabled=True),
+                       hi=pn.widgets.FloatInput(name='max', value=1.0, width=box, margin=(5, margin), disabled=True))
+        self._clim_titles[id(widgets)] = f'{name} {self.labels[w]}'.strip() # shown above the boxes, not in them
+
+        def on_auto(event):
+            '''Enable the limits when auto is off, starting from the current frame's range.'''
+            widgets['lo'].disabled = widgets['hi'].disabled = event.new
+            if event.new: return
+            widgets['lo'].value, widgets['hi'].value = self._frame_clim(current())
+        widgets['auto'].param.watch(on_auto, 'value')
+        return widgets
 
     def build_spatial_image(self, name: str, w: int):
         '''Spatial image of channel w for dataset name, with crosshair; click to select (x, z).
@@ -709,22 +863,25 @@ class AcousticScanViewer(AcousticViewer):
         z0, z1 = self._bounds(self.z_axis)
         kdims = [hv.Dimension('x', label='X (mm)'), hv.Dimension('z', label='Z (mm)')]
 
-        def render(s_idx=0, k_idx=0, component='abs'):
-            '''Image at the selected sample (and scale), using the selected component for complex data.'''
+        def render(s_idx=0, k_idx=0, component='abs', auto=True, lo=0.0, hi=1.0):
+            '''Image at the selected sample (and scale), using the selected component for complex data. The colour
+            range is the frame's min/max when `auto`, else (lo, hi).'''
             if info['axis'] is not None: s_idx = min(s_idx, len(info['axis']) - 1) # s_idx may belong to another dataset
-            grid = self.get_slice(name, s_idx, k_idx)[w]
-            if info['complex']: grid = COMPONENTS[component](grid)
+            grid = self._image_grid(name, w, s_idx, k_idx, component)
+            clim = self._frame_clim(grid) if auto or lo is None or hi is None or not lo < hi else (lo, hi)
             title = f"{self.labels[w]} {name}"
             if info['kind'] == 'cwt': title += f" | {info['cwt_freqs'][k_idx]:.2f} MHz"
             if info['kind'] != 'map': title += f" | {info['axis_label']} = {info['axis'][s_idx]:.3f}"
             return hv.Image(self._orient(grid), bounds=(x0, z0, x1, z1), kdims=kdims, vdims=[name]).opts(
                 title=title, cmap='twilight' if info['complex'] and component == 'angle' else 'Viridis',
-                colorbar=True, frame_width=self.width, frame_height=self.height, tools=['tap', 'hover'], framewise=True,
+                colorbar=True, frame_width=self.width, frame_height=self.height, tools=['tap', 'hover'],
+                clim=clim, # colour per frame, axes fixed (not framewise, keeps the zoom)
             )
 
         watched = {'trace': ['s_idx'], 'cwt': ['s_idx', 'k_idx'], 'map': []}[info['kind']]
         if info['complex']: watched = watched + ['component']
-        image = hv.DynamicMap(render, streams=[streams.Params(self, watched)] if watched else []) # lazy: styled only once a backend is loaded
+        clim_streams = [streams.Params(widget, ['value'], rename={'value': key}) for key, widget in self.clim_widgets[w].items()]
+        image = hv.DynamicMap(render, streams=([streams.Params(self, watched)] if watched else []) + clim_streams) # lazy: styled only once a backend is loaded
         plot = image * self._crosshair(self._set_xz)
         return plot
 
@@ -733,7 +890,8 @@ class AcousticScanViewer(AcousticViewer):
     # -------------------------------------------------------------------------
 
     def build_view(self, name: str):
-        '''Assemble the layout for one dataset: images on top / lines below, images only for 2D maps, or images left / scalograms right for CWT.
+        '''Assemble the layout for one dataset: line plots (or scalograms for CWT) on the left / images on the right,
+        images only for 2D maps.
 
         Parameters
         ----------
@@ -743,22 +901,32 @@ class AcousticScanViewer(AcousticViewer):
         kind = self.info[name]['kind']
         images = pn.Column(*[self.build_spatial_image(name, w) for w in range(self.shape[0])])
         if kind == 'cwt':
-            return pn.Row(images, pn.Column(*[self.build_scalogram(name, w) for w in range(self.shape[0])]))
+            return pn.Row(pn.Column(*[self.build_scalogram(name, w) for w in range(self.shape[0])]), images)
         if kind == 'map':
             return images  # 2D maps: images only
-        return pn.Column(images, pn.Column(*[self.build_line_plot(name, spec) for spec in self._line_specs(name)]))
+        return pn.Row(pn.Column(*[self.build_line_plot(name, spec) for spec in self._line_specs(name)]), images)
 
     @param.depends('dataset')
     def view(self):
         '''Current dataset's layout; built on first selection and reused afterwards.'''
         return super().view()
 
+    def _scalogram_clim_row(self):
+        '''Scalogram colour range controls, only visible while a CWT dataset is selected.'''
+        row = pn.Row(*[self._clim_group(c) for c in self.scalogram_clim_widgets])
+        row.visible = self.info[self.dataset]['kind'] == 'cwt'
+        self.param.watch(lambda e: setattr(row, 'visible', self.info[e.new]['kind'] == 'cwt'), 'dataset')
+        return row
+
     @param.depends('dataset', 'x_idx', 'z_idx', 's_idx', 'k_idx')
     def readout(self):
-        '''Markdown line showing the selected X, Z, sample and CWT frequency.'''
+        '''Markdown line showing the selected X, Z, sample (index and value) and CWT frequency.'''
         info = self.info[self.dataset]
-        text = f"**X, Z** = {self.x_axis[self.x_idx]:g}, {self.z_axis[self.z_idx]:g} mm"
-        if info['axis'] is not None: text += f" &nbsp;|&nbsp; **{info['axis_label']}** = {info['axis'][self.s_idx]:.3f}"
+        text = (f"**X** = {self.x_axis[self.x_idx]:g} mm [{self.x_idx}] &nbsp;|&nbsp; "
+                f"**Z** = {self.z_axis[self.z_idx]:g} mm [{self.z_idx}]")
+        if info['axis'] is not None:
+            s_idx = min(self.s_idx, len(info['axis']) - 1) # s_idx may belong to another dataset
+            text += f" &nbsp;|&nbsp; **{info['axis_label']}** = {info['axis'][s_idx]:.3f} [{s_idx}]"
         if info['kind'] == 'cwt': text += f" &nbsp;|&nbsp; **CWT freq** = {info['cwt_freqs'][self.k_idx]:.2f} MHz"
         return pn.pane.Markdown(text)
 
@@ -769,6 +937,9 @@ class AcousticScanViewer(AcousticViewer):
             pn.pane.Markdown(f"## 📊 Scanned waveform visualization: `{self.from_group}` ({self.shape[0]} channels)"),
             pn.pane.Markdown("*Click an image to move the crosshair. Click a line plot or scalogram to select the sample.*"),
             pn.Row(dataset_widget, self._component_widget()),
+            # colour range per channel; each group as wide as an image (set by aspect_ratio), see `_clim_group_width`
+            pn.Row(*[self._clim_group(c) for c in self.clim_widgets]),
+            self._scalogram_clim_row(),
             self.readout,
             self.view,
         )

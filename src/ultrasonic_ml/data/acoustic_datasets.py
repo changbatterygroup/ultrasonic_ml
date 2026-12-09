@@ -720,7 +720,7 @@ class AcousticDatabase:
         return f'{n:.2f} TB'
 
     def check_dataset_size(self, h5: h5py.File, group: str, datasets: dict[str, tuple[tuple, str]]) -> None:
-        '''Print the estimated size of the datasets a setup_ method will create, and ask the user to confirm.
+        '''Print the estimated size of the datasets a ``setup_*`` method will create, and ask the user to confirm.
 
         The size is shape x itemsize: datasets are not compressed, so the file grows by about this much once they are filled.
         Datasets that already exist are reused by require_dataset and add nothing.
@@ -936,6 +936,120 @@ class AcousticDatabase:
                 hilbert_dset[idx] = self._hilbert(data)
    
     # -------------------------------------------------------------------------
+    # Time crop: used before preprocessing (raw_data) and before the CWT
+    # -------------------------------------------------------------------------
+
+    @staticmethod
+    def _time_crop_slice(crop, n):
+        '''Turn a time crop ``(start, stop)`` in samples into a slice. ``stop = -1`` means up to and including the last sample,
+        so ``(0, -1)`` is the full waveform. Other negative values count from the end as in Python slicing.
+
+        Parameters
+        ----------
+        crop : tuple[int, int] | None
+            The (start, stop) sample indices, or None for the full waveform.
+        n : int
+            The number of samples in the waveform.
+
+        Returns
+        -------
+        slice
+            The resolved slice with non-negative start and stop.
+        '''
+        if crop is None: return slice(0, n)
+        start, stop = crop
+        stop = n if stop == -1 else stop
+        start, stop, _ = slice(start, stop).indices(n)
+        if stop <= start: raise ValueError(f'Empty time crop {crop} for {n} samples')
+        return slice(start, stop)
+
+    @staticmethod
+    def _grid_positions(spatial_shape: tuple, n_grid: int = 10) -> list[tuple]:
+        '''Positions on an evenly spaced grid of up to `n_grid` points along each spatial axis.
+
+        Parameters
+        ----------
+        spatial_shape : tuple
+            Shape of the axes between W and time, e.g. (X, Z).
+        n_grid : int, optional
+            Points per axis, by default 10 (fewer if the axis is shorter).
+
+        Returns
+        -------
+        list[tuple]
+            The position indices.
+        '''
+        axes = [np.unique(np.linspace(0, n - 1, min(n_grid, n)).round().astype(int)) for n in spatial_shape]
+        return list(itertools.product(*axes))
+
+    def view_time_crop(self, crop=(0, -1), idx=None, from_group='preprocessed_data', n_grid: int = 10):
+        '''Plot the mean waveform of each channel over an `n_grid` x `n_grid` grid of positions, with the time crop
+        shaded.
+
+        Parameters
+        ----------
+        crop : tuple[int, int] | None, optional
+            The (start, stop) sample indices, see `_time_crop_slice`. By default (0, -1), the full waveform.
+        idx : tuple | None, optional
+            Plot this single position (excluding the W and time axes) instead of the grid mean. By default None.
+        from_group : str, optional
+            The group containing 'waveforms', by default 'preprocessed_data'.
+        n_grid : int, optional
+            Grid points per spatial axis for the mean, by default 10.
+
+        Returns
+        -------
+        matplotlib.figure.Figure
+            The figure.
+        '''
+        with self.open_h5('r') as h5:
+            waveforms = h5[from_group]['waveforms']
+            time_array = waveforms.attrs['time_array'] / 1e3   # ns -> us
+            sl = self._time_crop_slice(crop, waveforms.shape[-1])
+            positions = self._grid_positions(waveforms.shape[1:-1], n_grid) if idx is None else [tuple(idx)]
+            traces = [np.nanmean([waveforms[(w, *pos)] for pos in positions], axis=0) # full trace, crop shaded below
+                      for w in range(waveforms.shape[0])]
+        labels = self.parameters.get('waveform_labels', [f'channel {w}' for w in range(len(traces))])
+
+        fig, ax = plt.subplots(figsize=(8, 3))
+        for trace, label in zip(traces, labels): ax.plot(time_array, trace, lw=0.8, label=label)
+        ax.axvspan(time_array[sl.start], time_array[sl.stop - 1], color='C3', alpha=0.15,
+                   label=f'kept [{sl.start}:{sl.stop}] ({sl.stop - sl.start} samples)')
+        where = f'at {idx}' if idx is not None else f'mean of {len(positions)} positions ({n_grid} x {n_grid} grid)'
+        ax.set(xlabel='Time (us)', ylabel='Voltage (mV)', title=f'Time crop, {where}')
+        ax.legend(fontsize='small')
+        fig.tight_layout()
+        return fig
+
+    def check_time_crop(self, crop=(0, -1), idx=None, from_group='preprocessed_data') -> slice:
+        '''Plot one waveform per channel with the time crop shaded (see `view_time_crop`) and ask the user to confirm
+        before continuing. Exits the interpreter (sys.exit) if the user does not answer 'y'.
+
+        Parameters
+        ----------
+        crop : tuple[int, int] | None, optional
+            The (start, stop) sample indices, see `_time_crop_slice`. By default (0, -1), the full waveform.
+        idx : tuple | None, optional
+            The position to plot, excluding the W and time axes. By default the first position.
+        from_group : str, optional
+            The group containing 'waveforms', by default 'preprocessed_data'.
+
+        Returns
+        -------
+        slice
+            The resolved time crop.
+        '''
+        self.view_time_crop(crop, idx=idx, from_group=from_group)
+        plt.show() # draw before the prompt
+        with self.open_h5('r') as h5: sl = self._time_crop_slice(crop, h5[from_group]['waveforms'].shape[-1])
+
+        prompt = f"Time crop [{sl.start}:{sl.stop}] ({sl.stop - sl.start} samples). Are you satisfied with this crop? (y - proceed with calculation / n - exit): "
+        answer = input(prompt).strip().lower()
+        if answer == 'y': return sl
+        print("Time crop rejected, exiting.")
+        sys.exit(0)
+
+    # -------------------------------------------------------------------------
     # Preprocessing
     # -------------------------------------------------------------------------
     
@@ -1013,6 +1127,14 @@ class AcousticDatabase:
         return butter(filter_order, [f_s * lower_fs_coeff, f_s * upper_fs_coeff], btype="bandpass", fs=f_s, output="sos")
     
     def _get_filter_sos(self):
+        '''Rebuild the band-pass filter used for preprocessing from the attributes of preprocessed_data/waveforms.
+
+        Returns
+        -------
+        np.ndarray
+            Second order sections, see `_build_filter_sos`.
+        '''
+        print('retrieving filter...')
         with self.open_h5('r') as h5:
             lower_fs_coeff = h5['preprocessed_data/waveforms'].attrs['lower_fs_coeff']
             upper_fs_coeff = h5['preprocessed_data/waveforms'].attrs['upper_fs_coeff']
@@ -1053,7 +1175,8 @@ class AcousticDatabase:
         try: return np.unique(self.get_indexed_parameter('transducerFrequency'))
         except KeyError: return np.unique(np.atleast_1d(np.asarray(self.parameters['transducerFrequency']['value'], dtype='f8')))
     
-    def check_filter_parameters(self, lower_fs_coeff: float, upper_fs_coeff: float, filter_order: int, idx: tuple | None = None):
+    def check_filter_parameters(self, lower_fs_coeff: float, upper_fs_coeff: float, filter_order: int, idx: tuple | None = None,
+                                crop: slice | None = None):
         '''Build the bandpass filter, print its cutoffs and its gain at the transducer frequencies, plot its response over
         the spectrum of one raw waveform, and ask the user to confirm before continuing.
 
@@ -1070,6 +1193,9 @@ class AcousticDatabase:
             The order of the filter.
         idx : tuple | None, optional
             Index of the middle axes of the raw waveform whose spectrum is plotted, by default None (the first one).
+        crop : slice | None, optional
+            Time crop applied to the raw waveform before its spectrum is taken (see `setup_preprocessed_data`), by default
+            None (the full waveform).
 
         Returns
         -------
@@ -1088,7 +1214,7 @@ class AcousticDatabase:
 
         # Filter response over the spectrum of one raw waveform per channel
         idx = (0,)*(len(self.shape) - 2) if idx is None else tuple(idx)
-        with self.open_h5('r') as h5: raw = h5['raw_data']['waveforms'][(slice(None), *idx)] # (W, T)
+        with self.open_h5('r') as h5: raw = h5['raw_data']['waveforms'][(slice(None), *idx, crop or slice(None))] # (W, T)
         freq = np.fft.rfftfreq(raw.shape[-1], d=1/f_s)[1:] # Hz, without DC for the log axis
         spectra = np.abs(np.fft.rfft(np.nan_to_num(raw - np.nanmean(raw, axis=-1, keepdims=True)), axis=-1))[:, 1:]
         spectra_db = 20*np.log10(spectra/np.max(spectra, axis=-1, keepdims=True) + 1e-12)
@@ -1103,7 +1229,7 @@ class AcousticDatabase:
         self._label(ax, 'Frequency (MHz)', 'dB (spectra normalized to max)')
         fig.legend(loc='outside lower center', ncol=(len(raw) + 2)//2, fontsize='small') # W channels + filter gain + transducer band
         fig.suptitle(f'Bandpass check, raw spectrum at idx={idx}')
-        plt.show() # draw before the prompt
+        fig.show() # draw before the prompt
 
         prompt = "Are you satisfied with these filter parameters? (y - proceed with calculation / n - exit): "
         answer = input(prompt).strip().lower()
@@ -1111,9 +1237,56 @@ class AcousticDatabase:
         print("Parameters rejected, exiting.")
         sys.exit(0)
 
-    def setup_preprocessed_data(self, apply_ungain: bool = False, apply_filter: bool = False, lower_fs_coeff: float = 1/2500, upper_fs_coeff: float = 1/5, filter_order: int = 3, check_filter: bool = True, check_size: bool = True):
-        '''Setup preprocessed group, dataset, and attributes
-        
+    def _block_slices(self, shape: tuple) -> Iterator[tuple]:
+        '''Yield slices over the middle axes ``(R, *inner)`` of `shape`, one HDF5 chunk block at a time.
+        Each block is read and written as one slab (all time samples), so every chunk is touched once.
+
+        Parameters
+        ----------
+        shape : tuple
+            The dataset shape ``(W, *middle, T)``.
+        '''
+        middle, chunks = tuple(shape[1:-1]), self._chunks(shape, 4)[1:-1]
+        for start in itertools.product(*(range(0, n, c) for n, c in zip(middle, chunks))):
+            yield tuple(slice(s, min(s + c, n)) for s, c, n in zip(start, chunks, middle))
+
+    def _preprocess_block(self, data: np.ndarray) -> np.ndarray:
+        '''Apply the preprocessing (band-pass filter if `self.sos` is set) along the time axis of a block of waveforms.
+
+        Parameters
+        ----------
+        data : np.ndarray
+            Raw waveforms, time on the last axis.
+
+        Returns
+        -------
+        np.ndarray
+            The preprocessed waveforms, same shape.
+        '''
+        # if apply_ungain: data = self._undo_gain(data, gain, offset)
+        if self.sos is not None: data = sosfiltfilt(self.sos, data, axis=-1)
+        return data
+
+    def setup_preprocessed_data(self, apply_ungain: bool = False, apply_filter: bool = False, align_first_break: bool = False,
+                                lower_fs_coeff: float = 1/2500, upper_fs_coeff: float = 1/5, filter_order: int = 3, 
+                                check_filter: bool = True, check_size: bool = True,
+                                onset_fraction: float = 0.1, rollback_stride: int = 10, check_rollback: bool = True,
+                                crop=(0, -1), crop_idx: tuple | None = None,
+                                ):
+        '''Setup preprocessed group, dataset, and attributes.
+
+        Steps, in order: time crop of the raw data (``crop``, checked with `check_time_crop` unless it keeps the full
+        waveform), band-pass filter, first break alignment. The time axis follows the crop: it starts at the first kept
+        sample.
+
+        With ``align_first_break``, the channels are shifted so that their first breaks line up: the rollback of each channel
+        is found from the onset of its mean preprocessed Hilbert envelope over every ``rollback_stride``-th position
+        (see `_first_break_rollbacks` and `_calculate_rollback`), in a read-only pass over the raw data. Channel w is then stored from sample ``rollbacks[w]``, and every channel is cut to
+        ``T - max(rollbacks)`` samples. Alignment needs more than one channel; with a single channel the rollbacks are 0.
+
+        Attributes written on 'waveforms' and 'hilbert': 'crop' (kept raw samples (start, stop)), 'align_first_break',
+        'rollbacks', 'time_array' (of the cropped and aligned time axis), and the filter settings on 'waveforms'.
+
         Parameters
         ----------
         apply_ungain : bool
@@ -1132,44 +1305,81 @@ class AcousticDatabase:
         check_size : bool
             Print the estimated size of the new datasets and ask to confirm before creating them (see `check_dataset_size`),
             by default True.
+        align_first_break : bool
+            Align the first break of the channels, by default False.
+        onset_fraction : float
+            Alignment only: the onset is the first sample where the mean envelope exceeds this fraction of its maximum
+            (same rule as `_tof_idx`), by default 0.1.
+        rollback_stride : int
+            Alignment only: use every `rollback_stride`-th position to estimate the rollbacks, by default 10.
+        check_rollback : bool
+            Alignment only: plot the mean waveforms with their onsets and ask for confirmation, see
+            `check_first_break_rollbacks`. By default True.
+        crop : tuple[int, int] | None
+            Raw samples (start, stop) to keep, applied before anything else, e.g. (500, -1) to drop the first 500 samples.
+            See `_time_crop_slice`. By default (0, -1), the full waveform.
+        crop_idx : tuple | None
+            Position of the waveform plotted in the crop check, by default the first position.
         '''
-        metadata = {}
+        # 1. time crop of the raw data
+        n_raw = self.shape[-1]
+        sl = self._time_crop_slice(crop, n_raw)
+        if (sl.start, sl.stop) != (0, n_raw): sl = self.check_time_crop(crop, idx=crop_idx, from_group='raw_data')
+
+        # 2. filter
+        if apply_ungain: pass # TODO: later, get gain columns and indices/values from paramters collection mode
+        if not apply_filter: self.sos = None
+        elif check_filter: self.sos = self.check_filter_parameters(lower_fs_coeff, upper_fs_coeff, filter_order, crop=sl)
+        else: self.sos = self._build_filter_sos(lower_fs_coeff, upper_fs_coeff, filter_order)
+        metadata = {"lower_fs_coeff": lower_fs_coeff, "upper_fs_coeff": upper_fs_coeff, "filter_order": filter_order} if apply_filter else {}
+
+        # 3. first break alignment, on the cropped and filtered data
+        n_channels = len(self.parameters['waveform_labels'])
+        rollbacks = np.zeros(n_channels, dtype=np.int64)
+        if align_first_break:
+            if n_channels < 2: print('Only one waveform. No need to align first breaks')
+            elif check_rollback: rollbacks = self.check_first_break_rollbacks(onset_fraction=onset_fraction, stride=rollback_stride, crop=sl)
+            else: rollbacks = self._first_break_rollbacks(onset_fraction=onset_fraction, stride=rollback_stride, crop=sl)
+        n_time = (sl.stop - sl.start) - int(rollbacks.max())
+        shape = self.shape[:-1] + (n_time,)
+        time_array = np.asarray(self.parameters['time_array'])[sl.start:sl.start + n_time] # starts at the first kept sample
+
         with self.open_h5() as h5:
-            if check_size: self.check_dataset_size(h5, 'preprocessed_data', {'waveforms': (self.shape, 'f4'), 'hilbert': (self.shape, 'c8')})
+            if check_size: self.check_dataset_size(h5, 'preprocessed_data', {'waveforms': (shape, 'f4'), 'hilbert': (shape, 'c8')})
             grp = h5.require_group('preprocessed_data')
-            waveform_dset = grp.require_dataset('waveforms', shape=self.shape, dtype='f4', chunks=self._chunks(self.shape, 4), fillvalue=np.nan, track_order=True)
-            hilbert_dset = grp.require_dataset('hilbert', shape=self.shape, dtype='c8', chunks=self._chunks(self.shape, 8), fillvalue=np.complex64(np.nan), track_order=True)
+            for name in ('waveforms', 'hilbert'):
+                if name in grp and grp[name].shape != shape:
+                    raise ValueError(f"preprocessed_data/{name} exists with shape {grp[name].shape}, new shape is {shape} "
+                                     "(crop or alignment changed the time length). Delete the 'preprocessed_data' group and rerun.")
+            waveform_dset = grp.require_dataset('waveforms', shape=shape, dtype='f4', chunks=self._chunks(shape, 4), fillvalue=np.nan, track_order=True)
+            hilbert_dset = grp.require_dataset('hilbert', shape=shape, dtype='c8', chunks=self._chunks(shape, 8), fillvalue=np.complex64(np.nan), track_order=True)
 
-            if apply_ungain: pass # TODO: later, get gain columns and indices/values from paramters collection mode
-            if not apply_filter: self.sos = None
-            elif check_filter: self.sos = self.check_filter_parameters(lower_fs_coeff, upper_fs_coeff, filter_order)
-            else: self.sos = self._build_filter_sos(lower_fs_coeff, upper_fs_coeff, filter_order)
-            if apply_filter:
-                metadata.update({"lower_fs_coeff": lower_fs_coeff, "upper_fs_coeff": upper_fs_coeff, "filter_order": filter_order})
-            
             waveform_dset.attrs.update(metadata)
-            waveform_dset.attrs['time_array'] = self.parameters['time_array']
-            hilbert_dset.attrs['time_array'] = self.parameters['time_array']
-    
-    def fill_preprocessed_data(self, idxs: Iterator[tuple]) -> None:   
-        '''Fill a series of specific locations in the raw data dataset.
-                
-        Parameters
-        ----------
-        idxs : Iterator[tuple]
-            An iterator of tuples, where each tuple contains an index.
-            The index should fill axis until the last dimension. Data will be retrieved from the raw_data group
+            for dset in (waveform_dset, hilbert_dset):
+                dset.attrs['crop'] = (sl.start, sl.stop)
+                dset.attrs['align_first_break'] = bool(align_first_break)
+                dset.attrs['rollbacks'] = rollbacks
+                dset.attrs['time_array'] = time_array
+
+    def fill_preprocessed_data(self) -> None:
+        '''Fill 'preprocessed_data' from 'raw_data', one chunk block at a time: crop the raw samples to 'crop', preprocess,
+        compute the Hilbert transform, and keep samples ``[rollbacks[w], rollbacks[w] + T)`` of channel w
+        (see `setup_preprocessed_data`).
         '''
         with self.open_h5() as h5:
+            raw = h5['raw_data']['waveforms']
             waveform_dset, hilbert_dset = self.get_check_group(h5, 'preprocessed_data')
-            
-            for idx in tqdm(idxs, desc="Writing preprocessed data", total=math.prod(self.shape[:-1])):
-                data = h5['raw_data']['waveforms'][*idx]
-                # if apply_ungain: waveform = self._undo_gain(waveform, gain, offset)
-                if self.sos is not None: data = sosfiltfilt(self.sos, data)
+            rollbacks, n_time = waveform_dset.attrs['rollbacks'], waveform_dset.shape[-1]
+            start, stop = waveform_dset.attrs['crop'] if 'crop' in waveform_dset.attrs else (0, raw.shape[-1])
+            blocks = list(self._block_slices(self.shape))
 
-                waveform_dset[*idx] = data
-                hilbert_dset[*idx] = self._hilbert(data)
+            for w in range(self.shape[0]):
+                window = slice(int(rollbacks[w]), int(rollbacks[w]) + n_time)
+                for block in tqdm(blocks, desc=f"Writing preprocessed data, channel {w}", unit="block"):
+                    data = self._preprocess_block(raw[(w, *block, slice(int(start), int(stop)))])
+                    analytic = self._hilbert(data)
+                    waveform_dset[(w, *block)] = data[..., window]
+                    hilbert_dset[(w, *block)] = analytic[..., window]
 
     def write_preprocessed_data(self, **kwargs):
         '''Write preprocessed data to the HDF5 file.
@@ -1177,105 +1387,149 @@ class AcousticDatabase:
         Parameters
         ----------
         **kwargs
-            Parameters passed to :meth:`setup_preprocessed_data`. See that
-            method for the available preprocessing options.
+            Parameters passed to :meth:`setup_preprocessed_data`, e.g. ``apply_filter`` or ``align_first_break``.
+            See that method for the available preprocessing options.
         '''
         self.setup_preprocessed_data(**kwargs)
-        self.fill_preprocessed_data(self.index_generator())
+        self.fill_preprocessed_data()
         print('\tFinished')
-    
+
     # -------------------------------------------------------------------------
     # Alignment - TODO: is it better to implement as phase shift in fft instead?
     # -------------------------------------------------------------------------
-    
+
     @staticmethod
-    def _calculate_rollback(waveform):
+    def _calculate_rollback(waveform, onset_fraction=0.1):
         '''
-        Calculate the average rollback value for each of the mean waveforms from forward and reverse directions
-        
+        Calculate the rollback of each channel: the onset of its envelope, i.e. the first sample above `onset_fraction` of
+        its maximum (same rule as `_tof_idx`), relative to the earliest channel.
+
         Parameters:
         -----------
         waveform: np.ndarray
-            The waveform data with the collection direction in the first axis and the time in the last axis
-            
+            Envelopes with the channel in the first axis and the time in the last axis. Any axes in between are averaged.
+        onset_fraction: float
+            Fraction of the maximum that defines the onset, by default 0.1.
+
         Returns:
         --------
         np.ndarray
-            The mean rollback values for each waveform profile.
+            The rollback of each channel.
         '''
         mean_profile = np.nanmean(waveform, axis=tuple(i for i in range(1,len(waveform.shape)-1)))
-        peak_distances = np.array([ find_peaks(profile, height=0.25*profile.max())[0][0] for profile in mean_profile ])
-        rollback = peak_distances-min(peak_distances)
+        onsets = AcousticDatabase._envelope_onsets(mean_profile, onset_fraction)
+        rollback = onsets-min(onsets)
         return rollback
-    
-    def setup_first_break_aligned_data(self, from_group='preprocessed_data', check_size: bool = True): # TODO: raise error and handle in write function instead if no need to write
+
+    @staticmethod
+    def _envelope_onsets(profiles: np.ndarray, onset_fraction: float = 0.1) -> np.ndarray:
+        '''First sample of each envelope above `onset_fraction` of its maximum (same rule as `_tof_idx`).
+
+        Parameters
+        ----------
+        profiles : np.ndarray
+            Envelopes, shape (W, T).
+        onset_fraction : float, optional
+            Fraction of the maximum that defines the onset, by default 0.1.
+
+        Returns
+        -------
+        np.ndarray
+            The onset index of each envelope.
         '''
-        Set up the group storing waveforms aligned by first breakfor the dataset.
+        return np.array([ int(np.argmax(profile > onset_fraction*np.nanmax(profile))) for profile in profiles ])
+
+    def check_first_break_rollbacks(self, onset_fraction: float = 0.1, stride: int = 10, crop: slice | None = None) -> np.ndarray:
+        '''Compute the first break rollbacks (see `_first_break_rollbacks`), plot the mean preprocessed waveform of the
+        sampled positions for each channel with its onset (rollback location) as a dotted line, and ask the user to
+        confirm before continuing. Exits the interpreter (sys.exit) if the user does not answer 'y'.
+        Uses the current filter (`self.sos`).
 
         Parameters
         ----------
-        from_group : str
-            The name of the group from which to read the waveforms to align.
-        check_size : bool, optional
-            Print the estimated size of the new datasets and ask to confirm before creating them (see `check_dataset_size`),
-            by default True.
+        onset_fraction : float, optional
+            Fraction of the envelope maximum that defines the onset, by default 0.1.
+        stride : int, optional
+            Use every `stride`-th position, by default 10.
+        crop : slice | None, optional
+            Time crop of the raw data, see `_first_break_rollbacks`. By default None (the full waveform).
+
+        Returns
+        -------
+        np.ndarray
+            The rollback (samples) of each channel.
         '''
-        if len(self.parameters['waveform_labels'])<2: print('Only one waveform. No need to align peaks'); return 
-        if self.parameters['collectionDirection']['value'] != 'both': print('Collection mode is one direction. No need to align peaks'); return
-        
-        with self.open_h5() as h5:
-            self.get_check_group(h5, from_group)
+        crop = crop or slice(0, self.shape[-1])
+        rollbacks, mean_waveform, mean_profile = self._first_break_rollbacks(onset_fraction, stride, return_profiles=True, crop=crop)
+        onsets = self._envelope_onsets(mean_profile, onset_fraction)
+        time_us = np.asarray(self.parameters['time_array'])[crop] / 1e3 # cropped time axis, ns -> us
+        labels = self.parameters['waveform_labels']
+
+        fig, axes = plt.subplots(len(labels), 1, figsize=(8, 1.8*len(labels) + 0.6), sharex=True, layout='constrained', squeeze=False)
+        for w, ax in enumerate(axes[:, 0]):
+            ax.plot(time_us, mean_waveform[w], color=f'C{w}', linewidth=0.8, label=labels[w])
+            ax.axvline(time_us[onsets[w]], color='k', linestyle=':', linewidth=1.2,
+                       label=f'onset {time_us[onsets[w]]:.2f} us, rollback {rollbacks[w]}')
+            ax.set_ylabel('mean (mV)')
+            ax.legend(loc='upper right', fontsize='small')
+        axes[-1, 0].set_xlabel('Time (us)')
+        fig.suptitle(f'First break check, mean preprocessed waveform of every {stride}th position')
+        plt.show() # draw before the prompt
+
+        prompt = "Are you satisfied with these first break rollbacks? (y - proceed with calculation / n - exit): "
+        answer = input(prompt).strip().lower()
+        if answer == 'y': return rollbacks
+        print("Rollbacks rejected, exiting.")
+        sys.exit(0)
+
+    def _first_break_rollbacks(self, onset_fraction: float = 0.1, stride: int = 10, return_profiles: bool = False,
+                               crop: slice | None = None):
+        '''Read-only pass over the raw data: mean preprocessed Hilbert envelope of each channel over every `stride`-th
+        position (in flattened position order), then the rollback of each channel from its onset (see `_calculate_rollback`).
+        Only the sampled positions are filtered and transformed. See `check_first_break_rollbacks` to plot and confirm them.
+
+        Parameters
+        ----------
+        onset_fraction : float, optional
+            Fraction of the envelope maximum that defines the onset, by default 0.1.
+        stride : int, optional
+            Use every `stride`-th position, by default 10.
+        return_profiles : bool, optional
+            Also return the mean preprocessed waveform and mean envelope of the sampled positions, by default False.
+        crop : slice | None, optional
+            Time crop applied to the raw data before preprocessing (see `setup_preprocessed_data`); the rollbacks are
+            relative to its start. By default None (the full waveform).
+
+        Returns
+        -------
+        np.ndarray | tuple[np.ndarray, np.ndarray, np.ndarray]
+            The rollback (samples) of each channel, and with `return_profiles` the mean waveform and mean envelope, (W, T).
+        '''
+        crop = crop or slice(0, self.shape[-1])
+        n_channels, n_time = self.shape[0], crop.stop - crop.start
+        total, count = np.zeros((n_channels, n_time)), np.zeros((n_channels, n_time))
+        waveform_total = np.zeros((n_channels, n_time)) # for the plot: mean preprocessed waveform
+        blocks = list(self._block_slices(self.shape))
+        with self.open_h5('r') as h5:
+            raw = h5['raw_data']['waveforms']
+            for w in range(n_channels):
+                seen = 0 # positions passed so far, keeps one global stride across blocks
+                for block in tqdm(blocks, desc=f"Finding first break, channel {w}", unit="block"):
+                    traces = raw[(w, *block, crop)].reshape(-1, n_time)
+                    sampled = traces[(-seen) % stride::stride]
+                    seen += len(traces)
+                    if len(sampled) == 0: continue
+                    data = self._preprocess_block(sampled)
+                    envelope = np.abs(self._hilbert(data))
+                    waveform_total[w] += np.nansum(data, axis=0)
+                    total[w] += np.nansum(envelope, axis=0)
+                    count[w] += np.sum(~np.isnan(envelope), axis=0)
+        mean_profile = total / np.maximum(count, 1)
+        rollbacks = self._calculate_rollback(mean_profile, onset_fraction)
+        print(f'First break rollbacks per channel (samples), onset at {onset_fraction:g} of max, every {stride}th position: {rollbacks}')
+        if return_profiles: return rollbacks, waveform_total / np.maximum(count, 1), mean_profile
+        return rollbacks
     
-            rollbacks = self._calculate_rollback(np.abs(h5[from_group]['hilbert'][:]))
-            max_ = rollbacks.max()
-            new_shape = self.shape[:-1] + (self.shape[-1]-max_,)
-            if check_size: self.check_dataset_size(h5, 'first_break_aligned', {'waveforms': (new_shape, 'f4'), 'hilbert': (new_shape, 'c8')})
-            grp = h5.require_group('first_break_aligned')
-
-            dset = grp.require_dataset('waveforms', shape=new_shape, dtype='f4', chunks=self._chunks(new_shape, 4), fillvalue=np.nan, track_order=True)
-            dset.attrs['from_group'] = str(h5[from_group])
-            dset.attrs['rollbacks'] = rollbacks
-            dset.attrs['time_array'] = self.parameters['time_array'][:-max_]
-            
-            hilbert = grp.require_dataset('hilbert', shape=new_shape, dtype='c8', chunks=self._chunks(new_shape, 8), fillvalue=np.complex64(np.nan), track_order=True)
-            hilbert.attrs['from_group'] = str(h5[from_group])
-            hilbert.attrs['rollbacks'] = rollbacks
-            hilbert.attrs['time_array'] = self.parameters['time_array'][:-max_]
-
-    def fill_first_break_aligned_data(self, idxs: Iterator[tuple], from_group='preprocessed_data') -> None:
-        """Align the first break of the waveforms in the dataset and write to new dataset
-
-        Parameters
-        ----------
-        idxs : Iterator[tuple]
-            An iterator of tuples containing indices to span all but first and last axis.
-        from_group : str
-            The name of the group from which to read the waveforms to align.
-        """          
-        with self.open_h5() as h5:
-            waveform_dset_unrolled, hilbert_dset_unrolled = self.get_check_group(h5, from_group)
-            waveform_dset, hilbert_dset = self.get_check_group(h5, 'first_break_aligned')
-            new_shape = hilbert_dset.shape
-            rollbacks = waveform_dset.attrs['rollbacks']
-
-            for idx in tqdm(idxs, desc="Aligning first break", total=math.prod(self.shape[:-1])):
-                    waveform_dset[*idx] = waveform_dset_unrolled[*idx,rollbacks[idx[0]]:new_shape[-1]+rollbacks[idx[0]]]
-                    hilbert_dset[*idx] = hilbert_dset_unrolled[*idx,rollbacks[idx[0]]:new_shape[-1]+rollbacks[idx[0]]]
-
-    def write_first_break_aligned_data(self, from_group='preprocessed_data', check_size: bool = True):
-        """Align the first break of the waveforms in the dataset and write to the HDF5 file.
-
-        Parameters
-        ----------
-        from_group : str, optional
-            The name of the group from which to read the waveforms to align, by default 'preprocessed_data'.
-        check_size : bool, optional
-            Passed to :meth:`setup_first_break_aligned_data`, by default True.
-        """
-        self.setup_first_break_aligned_data(from_group=from_group, check_size=check_size)
-        self.fill_first_break_aligned_data(self.index_generator(), from_group=from_group)
-        print('\tFinished')
-
     # -------------------------------------------------------------------------
     # Basic Analysis
     # -------------------------------------------------------------------------
@@ -1329,6 +1583,9 @@ class AcousticDatabase:
             
     def fill_tof_data(self, idxs: Iterator[tuple], from_group='preprocessed_data', crop=None) -> None:
         """Calculate the time of flight (first time the hilbert envelope crosses the threshold) and write it to 'tof'.
+        If the channels were first-break aligned (attribute 'rollbacks' of `from_group`/waveforms, see
+        `setup_preprocessed_data`), the rollback time ``rollbacks[w] * dt`` is added back to channel w, so the ToF is on
+        the original time axis of each channel.
 
         Parameters
         ----------
@@ -1342,12 +1599,19 @@ class AcousticDatabase:
         with self.open_h5() as h5:
             threshold_fraction = h5[from_group]['tof'].attrs['threshold_fraction']
             hilbert = h5[from_group]['hilbert']
-            time_array = h5[from_group]['waveforms'].attrs['time_array']
+            waveforms = h5[from_group]['waveforms']
+            time_array = waveforms.attrs['time_array']
             tof_dset = h5[from_group]['tof']
-            
+            # time each channel was shifted by first break alignment (ns), 0 if not aligned
+            dt = time_array[1] - time_array[0]
+            rollbacks = np.asarray(waveforms.attrs.get('rollbacks', np.zeros(waveforms.shape[0])))
+            rollback_time = rollbacks * dt
+            tof_dset.attrs['rollback_time'] = rollback_time
+            start = crop[0] if crop is not None else 0 # _tof_idx is relative to the start of the crop
+
             for idx in tqdm(idxs, desc="Calculating ToF", total=math.prod(self.shape[:-1])):
                 tof_idx = self._tof_idx(hilbert[*idx], threshold_fraction=threshold_fraction, crop=crop)
-                tof_dset[*idx] = time_array[tof_idx]
+                tof_dset[*idx] = time_array[start + tof_idx] + rollback_time[idx[0]]
     
     def write_tof_data(self, from_group='preprocessed_data', threshold_fraction=0.1, crop=None, check_size: bool = True):
         """Write time of flight data to the HDF5 file. Calls setup and fill functions with specific indexer.
@@ -1466,7 +1730,19 @@ class AcousticDatabase:
             '''
             return correlate(waveform, mother_waveform, mode=mode)
             
-    def _setup_mother_waveform(self, mother_db_path, thresh=0.1, butterworth_filter=True, **kwargs):
+    def _mother_filter_sos(self):
+        '''The preprocessing band-pass filter to apply to the mother waveform, or None if the preprocessing had no filter.
+
+        Returns
+        -------
+        np.ndarray | None
+            `self.sos`, or None (with a message) if it is None or was never set, e.g. `apply_filter=False`.
+        '''
+        sos = getattr(self, 'sos', None)
+        if sos is None: print('No preprocessing filter: the mother waveform is not filtered.')
+        return sos
+
+    def _setup_mother_waveform(self, mother_db_path, thresh=0.1, butterworth_filter=True, check=True, **kwargs):
         """Load the mother waveform for cross-correlation and crop it around its main pulse.
 
         The first waveform (row 0, first waveform column) of the SQLite file is used. The crop is
@@ -1480,9 +1756,14 @@ class AcousticDatabase:
         thresh : float, optional
             The threshold for cropping the mother waveform based on the hilbert envelope, by default 0.1.
         butterworth_filter : bool, optional
-            Whether to apply a 3rd order Butterworth band-pass filter (f_s/250 to f_s/5) first, by default True.
+            Whether to filter the mother waveform first with the preprocessing band-pass filter (`self.sos`: the cutoffs
+            and order chosen in `setup_preprocessed_data`, or read back from 'preprocessed_data/waveforms'), by default
+            True. Skipped with a message if the preprocessing had no filter (see `_mother_filter_sos`).
+        check : bool, optional
+            Plot the crop against the surrounding waveform and ask to confirm it, see `check_mother_waveform`.
+            By default True.
         **kwargs
-            Unused.
+            ``row``: row of the SQLite file to use, by default 0.
 
         Returns
         -------
@@ -1497,17 +1778,43 @@ class AcousticDatabase:
                 transducerFrequency = mother_db.parameters['transducerFrequency']
             else: transducerFrequency = mother_db.fetch_value(column='transducerFrequency', row=row, table='acoustics')
 
-
-        if butterworth_filter:
-            f_s = mother_db.parameters['f_s']
-            mother_waveform = sosfiltfilt(self.sos, mother_waveform)
+        sos = self._mother_filter_sos() if butterworth_filter else None
+        if sos is not None: mother_waveform = sosfiltfilt(sos, mother_waveform)
             
         hilbert_ = np.abs(hilbert(mother_waveform))
         indices = np.where(hilbert_ > hilbert_.max()*thresh)[0]
         max_ind = np.argmax(hilbert_)
         crop = ( max(0, 2*indices[0]-max_ind), min(len(mother_waveform), 2*indices[-1]-max_ind) )
         
+        if check: self.check_mother_waveform(mother_time_array, mother_waveform, crop, transducerFrequency, mother_db_path)
         return mother_waveform[crop[0]:crop[1]], mother_time_array[crop[0]:crop[1]], transducerFrequency
+
+    def check_mother_waveform(self, time_array, waveform, crop, mother_frequency, source='', pad=2.0):
+        '''Plot the mother waveform crop against a larger portion of the waveform (see `_plot_mother_crop`) and ask the
+        user to confirm before continuing. Exits the interpreter (sys.exit) if the user does not answer 'y'.
+
+        Parameters
+        ----------
+        time_array : np.ndarray
+            The uncropped time array (ns).
+        waveform : np.ndarray
+            The uncropped (filtered) mother waveform.
+        crop : tuple[int, int]
+            The (start, stop) samples kept for the cross-correlation.
+        mother_frequency : float
+            The transducer frequency (MHz).
+        source : str, optional
+            Where the mother waveform comes from, shown in the prompt.
+        pad : float | None, optional
+            Shown context on each side, in crop widths, by default 2. None shows the full waveform.
+        '''
+        self._plot_mother_crop(time_array, waveform, crop, mother_frequency, pad=pad)
+        plt.show() # draw before the prompt
+        prompt = (f"Mother waveform from {source}, {mother_frequency:.5g} MHz, crop [{crop[0]}:{crop[1]}] "
+                  f"({crop[1] - crop[0]} samples). Proceed with cross-correlation? (y/n): ")
+        if input(prompt).strip().lower() == 'y': return
+        print("Cross-correlation aborted.")
+        sys.exit(0)
 
     def _interp_mother_waveform(self, time_array, mother_waveform, mother_time_array):
         '''Interpolate the mother waveform to match the time step of the dataset. The starting times are matched.
@@ -1537,6 +1844,8 @@ class AcousticDatabase:
         '''Set up the cross-correlation dataset 'x_corr' in `from_group`, and store the mother waveform as its attributes.
 
         Attributes written: 'mode', 'mother_waveform', 'mother_time_array', 'mother_frequency', 'lags'.
+        Order: load the mother waveform and confirm its crop (see `check_mother_waveform`), then check the dataset size,
+        then create the dataset.
 
         Parameters
         ----------
@@ -1554,22 +1863,22 @@ class AcousticDatabase:
         **kwargs
             Passed to `_setup_mother_waveform`.
         '''
+        # 1. load the mother waveform and confirm its crop
         mother_waveform, mother_time_array, mother_frequency = self._setup_mother_waveform(mother_db_path, thresh, **kwargs)
-        with self.open_h5() as h5:
+        with self.open_h5('r') as h5:
             waveform, hilbert = self.get_check_group(h5, from_group)
-            if check_size: self.check_dataset_size(h5, from_group, {'x_corr': (hilbert.shape, 'f4')})
-            x_corr = h5[from_group].require_dataset('x_corr', shape=hilbert.shape, dtype='f4', chunks=self._chunks(hilbert.shape, 4), track_order=True)
-            
-            lags = correlation_lags(waveform.shape[-1], mother_waveform.shape[-1], mode=mode)
+            shape, n_time, time_array = hilbert.shape, waveform.shape[-1], waveform.attrs['time_array']
+        lags = correlation_lags(n_time, mother_waveform.shape[-1], mode=mode)
+        mother_interp, mother_time_interp = self._interp_mother_waveform(time_array, mother_waveform, mother_time_array)
+
+        # 2. check the dataset size, 3. create the dataset
+        with self.open_h5() as h5:
+            if check_size: self.check_dataset_size(h5, from_group, {'x_corr': (shape, 'f4')})
+            x_corr = h5[from_group].require_dataset('x_corr', shape=shape, dtype='f4', chunks=self._chunks(shape, 4), track_order=True)
             x_corr.attrs['mode'] = mode
-            x_corr.attrs['mother_waveform'], x_corr.attrs['mother_time_array'] = self._interp_mother_waveform(waveform.attrs['time_array'], mother_waveform, mother_time_array)
+            x_corr.attrs['mother_waveform'], x_corr.attrs['mother_time_array'] = mother_interp, mother_time_interp
             x_corr.attrs['mother_frequency'] = mother_frequency
             x_corr.attrs['lags'] = lags
-            
-            self.view_mother_waveform(from_group=from_group, from_dataset='x_corr')
-            if input(f"Mother waveform from {mother_db_path} with transducer frequency {mother_frequency:.5g} MHz. Proceed with cross-correlation? (y/n): ").strip().lower() != 'y':
-                print("Cross-correlation aborted.")
-                sys.exit(0)
 
     def fill_xcorrelation_data(self, idxs: Iterator[tuple], from_group='preprocessed_data', mode='same') -> None:
         """Cross-correlate each waveform with the mother waveform and write it to 'x_corr'.
@@ -1843,10 +2152,10 @@ class AcousticDatabase:
         time_fwhm = 2 * np.sqrt(B * np.log(2)) * C / transducer_frequency
         print(wavelet_name, f"at {transducer_frequency/1e6:.2f} MHz, width at fwhm: {time_fwhm * 1e6:.2f} us")
 
-    def check_wavelet_parameters(self, wavelet_name, n_scales, sampling_period, samples):
+    def check_wavelet_parameters(self, wavelet_name, n_scales, sampling_period, samples, f_range=None):
         '''Compute the CWT scales, print the wavelet widths, and ask the user to confirm before continuing.
 
-        The frequencies of interest are `n_scales` log-spaced frequencies from 1/5 to 10 times the transducer frequency.
+        The frequencies of interest are `n_scales` log-spaced frequencies over `f_range`.
         Exits the interpreter (sys.exit) if the user does not answer 'y'.
 
         Parameters
@@ -1859,6 +2168,8 @@ class AcousticDatabase:
             The time between samples, in the same time unit as 1/frequency (s).
         samples : int
             The number of samples per waveform.
+        f_range : tuple[float, float] | None, optional
+            Lowest and highest frequency of interest (Hz). By default None: 1/5 to 10 times the transducer frequency.
 
         Returns
         -------
@@ -1866,7 +2177,8 @@ class AcousticDatabase:
             The scales and the corresponding frequencies of interest (Hz).
         '''
         transducer_frequency = self.parameters['transducerFrequency']['value']*1e6
-        freqs_of_interest = np.geomspace(transducer_frequency/5, transducer_frequency*10, num=n_scales) #  in Hz
+        if f_range is None: f_range = (transducer_frequency / 5, transducer_frequency * 10)
+        freqs_of_interest = np.geomspace(f_range[0], f_range[1], num=n_scales) #  in Hz
         scales = pywt.central_frequency( wavelet_name)/ sampling_period/ freqs_of_interest # scale = f_c * fs / f_target
         
         self.morlet_fwhm_info(wavelet_name, freqs_of_interest[0])
@@ -1909,10 +2221,67 @@ class AcousticDatabase:
         
         return scale_indices, time_indices
     
-    def setup_cwt_data(self, from_group='preprocessed_data', wavelet_name='cmor0.5-1.0', n_scales=100, check_size: bool = True, **kwargs):
-        '''Set up the continuous wavelet transform dataset 'cwt' in `from_group`, with shape ``(W, R, *inner, n_scales, T)``.
+    def check_cwt_scalogram(self, waveforms, sl: slice, scales, freqs_of_interest, wavelet_name, time_stride=1,
+                            n_preview: int = 5, seed=None):
+        '''Compute the CWT of `n_preview` randomly selected positions with the chosen settings, plot their magnitudes
+        (rows: positions, columns: channels), and ask the user to confirm before the rest is computed. Exits the
+        interpreter (sys.exit) if the user does not answer 'y'.
 
-        Attributes written: 'wavelet_name', 'freqs_of_interest', 'scales'. Asks for confirmation (see `check_wavelet_parameters`).
+        Parameters
+        ----------
+        waveforms : h5py.Dataset
+            The waveforms to transform, shape (W, ..., T).
+        sl : slice
+            The time crop.
+        scales, freqs_of_interest : np.ndarray
+            The CWT scales and their frequencies (Hz), see `check_wavelet_parameters`.
+        wavelet_name : str
+            The pywt wavelet name.
+        time_stride : int, optional
+            Keep every `time_stride`-th output sample, by default 1.
+        n_preview : int, optional
+            Number of random positions to show, by default 5.
+        seed : int | None, optional
+            Seed of the random selection, by default None (different each call).
+        '''
+        spatial = waveforms.shape[1:-1]
+        flat = np.random.default_rng(seed).choice(math.prod(spatial), size=min(n_preview, math.prod(spatial)), replace=False)
+        positions = [tuple(int(i) for i in np.unravel_index(f, spatial)) for f in np.sort(flat)]
+        time_us = waveforms.attrs['time_array'][sl.start:sl.stop:time_stride] / 1e3 # ns -> us
+        freqs, c_freq = freqs_of_interest / 1e6, self.parameters['transducerFrequency']['value'] # MHz
+        labels, n_channels = self.parameters['waveform_labels'], waveforms.shape[0]
+
+        fig, axes = plt.subplots(len(positions), n_channels, figsize=(6*n_channels, 2.5*len(positions)), squeeze=False,
+                                 sharex=True, sharey=True)
+        for r, pos in enumerate(positions):
+            for w in range(n_channels):
+                ax = axes[r, w]
+                coefs, _ = pywt.cwt(waveforms[(w, *pos, sl)], scales, wavelet_name, sampling_period=self.parameters['dt']['value'], method='fft')
+                pcm = ax.pcolormesh(time_us, freqs, np.abs(coefs[:, ::time_stride]), cmap='viridis')
+                fig.colorbar(pcm, ax=ax)
+                ax.axhline(c_freq, color='red', linestyle='--', linewidth=1)
+                ax.set_yscale('log')
+                ax.set_title(f'{labels[w]} at {pos}', fontsize='small')
+            axes[r, 0].set_ylabel('Frequency (MHz)')
+        for ax in axes[-1]: ax.set_xlabel('Time (us)')
+        fig.suptitle('CWT magnitude of random positions (red: transducer frequency)')
+        fig.tight_layout()
+        plt.show() # draw before the prompt
+
+        if input("Are you satisfied with these scalograms? (y - proceed with calculation / n - exit): ").strip().lower() == 'y': return
+        print("Scalograms rejected, exiting.")
+        sys.exit(0)
+
+    def setup_cwt_data(self, from_group='preprocessed_data', wavelet_name='cmor0.5-1.0', n_scales=100, check_size: bool = True,
+                       crop=(0, -1), f_range=None, time_stride: int = 1, overwrite: bool = False, **kwargs):
+        '''Set up the continuous wavelet transform dataset 'cwt' in `from_group`, with shape
+        ``(W, R, *inner, n_scales, ceil(T_crop / time_stride))``.
+
+        Attributes written: 'wavelet_name', 'freqs_of_interest', 'scales', 'crop' (resolved (start, stop)), 'time_stride',
+        'time_array' (cropped and decimated, ns).
+        Confirmation order: time crop (`check_time_crop`), wavelet parameters (`check_wavelet_parameters`), the
+        dataset size (`check_dataset_size`), which depends on both, then preview scalograms of 5 random positions
+        (`check_cwt_scalogram`).
 
         Parameters
         ----------
@@ -1925,21 +2294,49 @@ class AcousticDatabase:
         check_size : bool, optional
             Print the estimated size of the new dataset and ask to confirm before creating it (see `check_dataset_size`),
             by default True.
+        crop : tuple[int, int] | None, optional
+            Time samples (start, stop) to transform, see `_time_crop_slice`. By default (0, -1), the full waveform.
+        f_range : tuple[float, float] | None, optional
+            Lowest and highest frequency of interest (Hz). By default None: 1/5 to 10 times the transducer frequency.
+        time_stride : int, optional
+            Keep every `time_stride`-th time sample of the CWT output, by default 1 (all). The CWT is computed on the full
+            cropped waveform and then decimated, so values at the kept samples are unchanged; only the output (and the
+            dataset size) shrinks.
+        overwrite : bool, optional
+            Delete an existing 'cwt' dataset (after all checks pass) and write a new one, by default False (an existing
+            dataset of the same shape is reused, a different shape raises an error).
         **kwargs
-            Unused.
+            ``plot_idx``: position of the sample waveform to plot in the crop check (default the grid mean).
         '''
         sampling_period = self.parameters['dt']['value']
+        sl = self.check_time_crop(crop, idx=kwargs.get('plot_idx'), from_group=from_group)                     # 1. time crop
+        n_time = sl.stop - sl.start
+        scales, freqs_of_interest = self.check_wavelet_parameters(wavelet_name, n_scales, sampling_period, n_time, f_range)  # 2. wavelet
+        time_stride = int(time_stride)
+        if time_stride < 1: raise ValueError(f"time_stride must be >= 1, got {time_stride}")
+        kept = slice(sl.start, sl.stop, time_stride) # output time samples
+        n_out = len(range(sl.start, sl.stop, time_stride))
+        if time_stride > 1:
+            nyquist = 1 / (2 * sampling_period * time_stride) # of the decimated output
+            print(f"CWT time axis: every {time_stride}th sample, {n_out} of {n_time} samples, "
+                  f"Nyquist frequency {nyquist/1e6:.3g} MHz (real part / phase above it look aliased)")
         with self.open_h5() as h5:
             waveform, _ = self.get_check_group(h5, from_group)
-            cwt_shape = waveform.shape[:-1]+(n_scales, waveform.shape[-1])
-            if check_size: self.check_dataset_size(h5, from_group, {'cwt': (cwt_shape, 'c8')})
-            scales, freqs_of_interest = self.check_wavelet_parameters(wavelet_name, n_scales, sampling_period, waveform.shape[-1])
+            cwt_shape = waveform.shape[:-1]+(n_scales, n_out)
+            if check_size: self.check_dataset_size(h5, from_group, {'cwt': (cwt_shape, 'c8')})                         # 3. size
+            self.check_cwt_scalogram(waveform, sl, scales, freqs_of_interest, wavelet_name, time_stride)       # 4. preview
             cwt_chunks = self._chunks(cwt_shape, 8, middle=(1,)*(len(cwt_shape)-3) + (n_scales,)) # one scalogram per position, split along time
+            if overwrite and 'cwt' in h5[from_group]:
+                print(f"Deleting existing {from_group}/cwt {h5[from_group]['cwt'].shape}")
+                del h5[from_group]['cwt']
             cwt_dset = h5[from_group].require_dataset('cwt', shape=cwt_shape, dtype='c8', chunks=cwt_chunks, track_order=True)
 
             cwt_dset.attrs['wavelet_name'] = wavelet_name
             cwt_dset.attrs['freqs_of_interest'] = freqs_of_interest
             cwt_dset.attrs['scales'] = scales
+            cwt_dset.attrs['crop'] = (sl.start, sl.stop)
+            cwt_dset.attrs['time_stride'] = time_stride
+            cwt_dset.attrs['time_array'] = waveform.attrs['time_array'][kept] # used by the viewers for the time axis
 
     def fill_cwt_data(self, idxs: Iterator[tuple], from_group='preprocessed_data') -> None:
         """Compute the continuous wavelet transform of each waveform and write it to 'cwt'.
@@ -1957,11 +2354,15 @@ class AcousticDatabase:
             scales = cwt_dset.attrs['scales']
             wavelet = cwt_dset.attrs['wavelet_name']
             sampling_period = self.parameters['dt']['value']
+            start, stop = cwt_dset.attrs['crop'] if 'crop' in cwt_dset.attrs else (0, waveforms.shape[-1]) # older files: no crop
+            stride = int(cwt_dset.attrs.get('time_stride', 1))
 
             for idx in tqdm(idxs, desc= "Calculating CWT", total=math.prod(self.shape[:-1])):
-               cwt_dset[*idx],_ = pywt.cwt(waveforms[*idx], scales, wavelet, sampling_period=sampling_period, method='fft')
+               coefs, _ = pywt.cwt(waveforms[*idx, start:stop], scales, wavelet, sampling_period=sampling_period, method='fft')
+               cwt_dset[*idx] = coefs[:, ::stride] # full-resolution CWT, then keep every stride-th sample
     
-    def write_cwt_data(self, from_group='preprocessed_data', wavelet_name='cmor0.5-1.0', n_scales=100, check_size: bool = True):
+    def write_cwt_data(self, from_group='preprocessed_data', wavelet_name='cmor0.5-1.0', n_scales=100, check_size: bool = True,
+                       crop=(0, -1), plot_idx=None, f_range=None, time_stride: int = 1, overwrite: bool = False):
         """Write continuous wavelet transform data to the HDF5 file. Calls setup and fill functions with specific indexer.
 
         Parameters
@@ -1969,13 +2370,27 @@ class AcousticDatabase:
         from_group : str, optional
             The name of the group from which to read the waveforms, by default 'preprocessed_data'.
         wavelet_name : str, optional
-            The pywt wavelet to use, by default 'cmor0.5-1.0'.
+            The pywt wavelet to use, by default 'cmor0.5-1.0'. This is a complex Morlet wavelet with bandwidth 0.5 and center frequency 1.0. When choosing the wavelet, it is best to choose one with bandwidth matching you feature size
         n_scales : int, optional
             The number of scales (frequencies), by default 100.
         check_size : bool, optional
             Passed to :meth:`setup_cwt_data`, by default True.
+        crop : tuple[int, int] | None, optional
+            Time samples (start, stop) to transform, by default (0, -1), the full waveform. See `_time_crop_slice`.
+        plot_idx : tuple | None, optional
+            Position of the sample waveform plotted with the crop shaded, by default the first position.
+        f_range : tuple[float, float] | None, optional
+            Lowest and highest frequency of interest (Hz). By default None: 1/5 to 10 times the transducer frequency.
+        time_stride : int, optional
+            Keep every `time_stride`-th time sample of the CWT output, by default 1 (all). The CWT is computed on the full
+            cropped waveform and then decimated, so values at the kept samples are unchanged; only the output (and the
+            dataset size) shrinks.
+        overwrite : bool, optional
+            Delete an existing 'cwt' dataset (after all checks pass) and write a new one, by default False (an existing
+            dataset of the same shape is reused, a different shape raises an error).
         """
-        self.setup_cwt_data(from_group, wavelet_name, n_scales, check_size=check_size)
+        self.setup_cwt_data(from_group, wavelet_name, n_scales, check_size=check_size, crop=crop, f_range=f_range,
+                            time_stride=time_stride, overwrite=overwrite, plot_idx=plot_idx)
         self.fill_cwt_data(self.index_generator(), from_group,)
         print('\tFinished')
     
@@ -2215,13 +2630,67 @@ class AcousticDatabase:
         matplotlib.figure.Figure
             The figure, e.g. to edit a label with fig.axes[0].set_ylabel(...).
         '''
+        with self.open_h5('r') as h5:
+            attrs = h5[from_group][from_dataset].attrs
+            return self._plot_mother_waveform(attrs['mother_time_array'], attrs['mother_waveform'], attrs['mother_frequency'])
+
+    @staticmethod
+    def _plot_mother_waveform(mother_time_array, mother_waveform, mother_frequency):
+        '''Plot a mother waveform, time in us.
+
+        Parameters
+        ----------
+        mother_time_array : np.ndarray
+            The time array (ns).
+        mother_waveform : np.ndarray
+            The mother waveform.
+        mother_frequency : float
+            The transducer frequency (MHz), shown in the title.
+
+        Returns
+        -------
+        matplotlib.figure.Figure
+            The figure.
+        '''
         fig, ax = plt.subplots(figsize=(4,3))
-        with self.open_h5() as h5:
-            mother_waveform = h5[from_group][from_dataset].attrs['mother_waveform']
-            mother_time_array = h5[from_group][from_dataset].attrs['mother_time_array']
-            mother_frequency = h5[from_group][from_dataset].attrs['mother_frequency']
-            ax.plot(mother_time_array, mother_waveform)
-            ax.set(xlabel='Time (ns)', ylabel='Voltage (mV)', title=f'Mother Waveform, {mother_frequency} MHz');
+        ax.plot(np.asarray(mother_time_array) / 1e3, mother_waveform) # ns -> us
+        ax.set(xlabel='Time (us)', ylabel='Voltage (mV)', title=f'Mother Waveform, {mother_frequency} MHz')
+        return fig
+
+    @staticmethod
+    def _plot_mother_crop(time_array, waveform, crop, mother_frequency, pad=2.0):
+        '''Plot the mother waveform around its crop, with the crop (the part used for the cross-correlation) shaded.
+
+        Parameters
+        ----------
+        time_array : np.ndarray
+            The uncropped time array (ns).
+        waveform : np.ndarray
+            The uncropped (filtered) mother waveform.
+        crop : tuple[int, int]
+            The (start, stop) samples kept for the cross-correlation.
+        mother_frequency : float
+            The transducer frequency (MHz), shown in the title.
+        pad : float | None, optional
+            Shown context on each side, in crop widths, by default 2. None shows the full waveform.
+
+        Returns
+        -------
+        matplotlib.figure.Figure
+            The figure.
+        '''
+        start, stop = int(crop[0]), int(crop[1])
+        margin = len(waveform) if pad is None else int(pad * (stop - start))
+        view = slice(max(0, start - margin), min(len(waveform), stop + margin)) # full waveform when pad is None
+        time_us = np.asarray(time_array) / 1e3 # ns -> us
+
+        fig, ax = plt.subplots(figsize=(8, 3))
+        ax.plot(time_us[view], np.asarray(waveform)[view], lw=0.8)
+        ax.axvspan(time_us[start], time_us[stop - 1], color='C3', alpha=0.15,
+                   label=f'used [{start}:{stop}] ({stop - start} samples)')
+        ax.set(xlabel='Time (us)', ylabel='Voltage (mV)', title=f'Mother Waveform, {mother_frequency} MHz')
+        ax.legend(fontsize='small')
+        fig.tight_layout()
         return fig
 
     def view_wavelet(self, idx, center_freq=2.25, from_group='preprocessed_data', from_dataset='cwt'):
@@ -2301,8 +2770,8 @@ class AcousticDatabase:
         """
         fig, ax = plt.subplots(figsize=(8, 4))
         with self.open_h5() as h5:
-            time_array = h5[from_group]['waveforms'].attrs['time_array'] / 1e3   # ns -> us
             dset = h5[from_group][from_dataset]
+            time_array = dset.attrs.get('time_array', h5[from_group]['waveforms'].attrs['time_array']) / 1e3 # cropped if set; ns -> us
             freqs = dset.attrs['freqs_of_interest']/1e6 # Hz->MHz
             c_freq = self.parameters['transducerFrequency']['value']
             mag = np.abs(dset[*idx])
@@ -2727,7 +3196,7 @@ class AcousticScanDatabase(AcousticDatabase):
         fig.suptitle(f'f={freq_mhz[f]:.2f} MHz, x,z=({x},{z}), group delay from {from_group}')
         return fig
 
-    def view_img_correlation(self, idx=None, from_group='first_break_aligned', from_dataset='x_corr'):
+    def view_img_correlation(self, idx=None, from_group='preprocessed_data', from_dataset='x_corr'):
         '''Plot every channel's cross-correlation image at one lag (top), and every channel's cross-correlation at one
         position (bottom).
 
@@ -3479,7 +3948,13 @@ class AcousticsSweepDatabase(AcousticDatabase):
 <HDF5 file "091626_singleroll_scan_1mm_multiplexer.h5" (mode r+)>
 |--<HDF5 dataset "config_metadata": shape (), type "|O"> [0.00 MB]
 |
-|--<HDF5 group "/first_break_aligned" (7 members)>
+|--<HDF5 group "/indexed_parameters" (4 members)>
+|  |--<HDF5 dataset "X": shape (151, 31), type "<f4"> [0.02 MB]
+|  |--<HDF5 dataset "Z": shape (151, 31), type "<f4"> [0.02 MB]
+|  |--<HDF5 dataset "collection_index": shape (151, 31), type "<f4"> [0.02 MB]
+|  |--<HDF5 dataset "time_collected": shape (151, 31), type "<f4"> [0.02 MB]
+|
+|--<HDF5 group "/preprocessed_data" (7 members)>
 |  |--<HDF5 dataset "amplitude": shape (2, 151, 31), type "<f4"> [0.04 MB]
 |  |  |--'crop': [   0 7500]  <int64, shape=(2,)>
 |  |--<HDF5 dataset "cwt": shape (2, 151, 31, 100, 17111), type "<c8"> [122217.70 MB]
@@ -3490,15 +3965,18 @@ class AcousticsSweepDatabase(AcousticDatabase):
 |  |  |--'freq_array': [       0.   ... 62496347.38]  <float64, shape=(8556,)>
 |  |  |--'window': hanning 
 |  |--<HDF5 dataset "hilbert": shape (2, 151, 31, 17111), type "<c8"> [1222.18 MB]
-|  |  |--'from_group': <HDF5 group "/preprocessed_data" (2 members)> 
+|  |  |--'align_first_break': True  <bool, shape=()>
 |  |  |--'rollbacks': [2889    0]  <int64, shape=(2,)>
 |  |  |--'time_array': [ 20000. ... 156880.]  <float64, shape=(17111,)>
 |  |--<HDF5 dataset "tof": shape (2, 151, 31), type "<f4"> [0.04 MB]
 |  |  |--'threshold_fraction': 0.1  <float64, shape=()>
-|  |  |--'from_group': first_break_aligned 
+|  |  |--'from_group': preprocessed_data 
 |  |  |--'crop': [   0 7500]  <int64, shape=(2,)>
 |  |--<HDF5 dataset "waveforms": shape (2, 151, 31, 17111), type "<f4"> [611.09 MB]
-|  |  |--'from_group': <HDF5 group "/preprocessed_data" (2 members)> 
+|  |  |--'lower_fs_coeff': 0.004  <float64, shape=()>
+|  |  |--'upper_fs_coeff': 0.2  <float64, shape=()>
+|  |  |--'filter_order': 3  <int64, shape=()>
+|  |  |--'align_first_break': True  <bool, shape=()>
 |  |  |--'rollbacks': [2889    0]  <int64, shape=(2,)>
 |  |  |--'time_array': [ 20000. ... 156880.]  <float64, shape=(17111,)>
 |  |--<HDF5 dataset "x_corr": shape (2, 151, 31, 17111), type "<f4"> [611.09 MB]
@@ -3508,21 +3986,6 @@ class AcousticsSweepDatabase(AcousticDatabase):
 |  |  |--'mother_time_array': [20000. ... 23512.]  <float64, shape=(440,)>
 |  |  |--'mother_frequency': 2.25  <float64, shape=()>
 |  |  |--'lags': [ -878 ... 16232]  <int64, shape=(17111,)>
-|
-|--<HDF5 group "/indexed_parameters" (4 members)>
-|  |--<HDF5 dataset "X": shape (151, 31), type "<f4"> [0.02 MB]
-|  |--<HDF5 dataset "Z": shape (151, 31), type "<f4"> [0.02 MB]
-|  |--<HDF5 dataset "collection_index": shape (151, 31), type "<f4"> [0.02 MB]
-|  |--<HDF5 dataset "time_collected": shape (151, 31), type "<f4"> [0.02 MB]
-|
-|--<HDF5 group "/preprocessed_data" (2 members)>
-|  |--<HDF5 dataset "hilbert": shape (2, 151, 31, 20000), type "<c8"> [1428.53 MB]
-|  |  |--'time_array': [ 20000. ... 179992.]  <float64, shape=(20000,)>
-|  |--<HDF5 dataset "waveforms": shape (2, 151, 31, 20000), type "<f4"> [714.26 MB]
-|  |  |--'lower_fs_coeff': 0.004  <float64, shape=()>
-|  |  |--'upper_fs_coeff': 0.2  <float64, shape=()>
-|  |  |--'filter_order': 3  <int64, shape=()>
-|  |  |--'time_array': [ 20000. ... 179992.]  <float64, shape=(20000,)>
 |
 |--<HDF5 group "/raw_data" (2 members)>
 |  |--<HDF5 dataset "hilbert": shape (2, 151, 31, 20000), type "<c8"> [1428.53 MB]
