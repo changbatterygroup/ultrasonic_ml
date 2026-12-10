@@ -3,14 +3,18 @@
 
 .. toctree::
    :maxdepth: 2
-   :caption: Contents:
+   :caption: Guide
+
+   data_structure
+
+.. toctree::
+   :maxdepth: 2
+   :caption: Examples
 
    examples/index
 
-.. autosummary::
-   :toctree: api
-   :recursive:
+.. toctree::
+   :maxdepth: 2
+   :caption: Reference
 
-   ultrasonic_ml.data
-   ultrasonic_ml.models
-   ultrasonic_ml.viz
+   api_reference

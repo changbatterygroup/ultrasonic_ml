@@ -2,238 +2,185 @@
 
 gathering code and notebooks for ultrasonic analysis
 
+## Installation
+
+In command line:
+
+Recommendation: install anaconda and create a new environment in command line. Change to this new environment for working in notebooks and installing requiements.
+```
+conda create --name ultrasound
+conda activate ultrasound
+```
+
+Clone repo:
+```
+git clone -b hdf5_format https://github.com/changbatterygroup/ultrasonic_ml.git
+```
+
+Install requirements:
+```
+pip install -r requirements.txt
+```
+
+Before attempting to import ultrasonic_ml packages in python, add to paths:
+```python
+import sys
+sys.path.append('<path_to_repo>/ultrasonic_ml/src/')
+
+from ultrasonic_ml.viz import ...
+```
+
+You can follow along with examples in the Notebooks folder
+
 ## Repository Structure:
 
 ```
-ultrasonic_ml
+ultrasonic_ml/
 |
 |-- README.md
 |-- .gitignore
-│
-├── Notebooks
-│   ├── Project folder
-|   │   ├── index.rst (outline what you want to display for sphinx documentation)
+|
+|-- requirements.txt
+|
+|-- Notebooks/ (examples, also shown in the sphinx documentation)
+|   |-- index.rst (lists the folders shown in the documentation)
+|   |-- gpu_tutorial.ipynb
+|   |-- SAM_examples/
+|   |   |-- index.rst (outline what you want to display for sphinx documentation)
 |   |   |-- notebooks and affiliated docs
-│   |   ...
+|   |   ...
+|   |
+|   |-- swept_parameter_examples/
+|   |   |-- index.rst
+|   |   |-- notebooks and affiliated docs
+|   |   ...
+|   |
+|   |-- toy_tmm_modeling/
+|   |   |-- index.rst
+|   |   |-- notebooks and affiliated docs
+|   |   ...
 |
-├── src (add to path and import pkgs: from ultrasonic_ml.viz import ...)
-│   ├── __init__.py
-│   ├── ultrasonic_ml
-|   │   ├── __init__.py
-|   |   |-- utils.py
+|-- src/ (add to path and import pkgs as shown below)
+|   |-- __init__.py
+|   |-- ultrasonic_ml/
+|   |   |-- __init__.py
+|   |   |-- utils.py (profiling, print_h5_schema, JSON encoding, ...)
+|   |   |-- data/
+|   |   |   |-- sqlite_datasets.py (AcousticSQlite: reads one acquisition SQLite file)
+|   |   |   |-- acoustic_datasets.py (AcousticDatabase and experiment types: SQLite files -> one HDF5 file, analysis)
+|   |   |   |-- pressure_datasets.py (PressureDataset: pressure logger exports, matched to acoustic times)
+|   |   |-- models/ (transfer matrix models and fitting)
+|   |   |-- viz/
+|   |   |   |-- acoustic_viewers.py (interactive HoloViz viewers of the HDF5 files)
+|
+|-- docs/ (sphinx documentation- updating instructions on bottom)
+|   |-- build/ (Don't edit)
+|   |   |-- html/
+|   |   |   |-- index.html (open this to look at documentation)
+|   |   |   |   ...
 |   |   |   ...
-|   │   ├── data
-|   │   ├── models
-|   │   ├── viz
+|   |
+|   |-- requirements.txt (packages needed to build the documentation)
+|   |-- source/
+|   |   |-- conf.py (configuration file for building and loading modules)
+|   |   |-- index.rst (structure of the documentation page, includes this README)
+|   |   |-- data_structure.md (SQLite and HDF5 structure, classes, adding an experiment type)
+|   |   |-- api_reference.rst (API pages generated from the docstrings)
+|   |   |-- examples/ (symlink to Notebooks folder, recreated by conf.py if missing)
+|   |   |   ...
 |
-|-- docs (sphinx documentation- updating instructions on bottom)
-|   |-- build (Don't edit)
-|   │   ├── html
-|   │   │   ├── index.html (open this to look at documentation)
-|   │   │   |   ...
-|   │   |   ...
-|   |-- source
-|   │   ├── conf.py (configuration file for building and loading modules)
-|   │   ├── index.rst (structure of the documentation page)
-|   │   ├── examples (symlink to Notebooks folder)
-|   │   |   ...
-│
+```
+* before using in python, add the repo to path lists
+```python
+import sys
+sys.path.append('~/.../ultrasonic_ml/src/')
+
+from ultrasonic_ml.viz import ...
 ```
 
-## Restructured to SQlite to faster analysis and visualization
+## SQLite -> HDF5 for faster analysis and visualization
 
-#### maintainance:
-* periodically update readme as the functions change
-* find and write TODO tests
+One or more SQLite acquisition files (e.g. every scan of a multi scan, or several sweeps) are combined into a single HDF5 file,
+with one dataset per quantity of shape `(W, R, *inner, T)`: channels, records, experiment specific axes (`(X, Z)` for scans), time.
+Analysis results (preprocessing, alignment, ToF, FFT, CWT, ...) are written to the same file and can be explored with the interactive viewers.
+
+```python
+from ultrasonic_ml.data.acoustic_datasets import AcousticScanDatabase
+
+db = AcousticScanDatabase(parent_folder='<folder>', h5_name='scan.h5',
+                          sqlite_paths=['scan_0.sqlite3', 'scan_1.sqlite3'])   # (W, 2, X, Z, T)
+db.sqlite_to_h5()
+db.write_preprocessed_data(apply_filter=True)
+db.print_schema()
+```
+
+The SQLite and HDF5 file structure, the classes, and how to add an experiment type are described on the
+**Data structure and classes** page of the documentation (`docs/source/data_structure.md`).
+The methods of every class are listed in the **API Reference**.
+
+#### Maintainance:
+* periodically update readme and `docs/source/data_structure.md` as the functions change
+* find and write TODO for tests
 * test heritability of base classes as more functions added on
 
+#### Naming Conventions:
+* These are used throughout databases. There are no hard rules, but provide structure for understanding the code
+* Hook: methods meant to be overridden by child classes are marked "Hook" in their docstring
+* Within class methods:
+    * `__<...>__()` are magic mathods that exibit special behaviors in python
+    * `_<...>()` are helper functions, meant to be called within the class only. But they can be accessed elsewhere
+    * `@staticmethod` above a method means it can be accessed without initializing a class object first
+    * `get_<...>` prefix usually means getting headers, metadata or small slices
+    * `fetch_<...>` prefix means retrieving large chunks of actual data. 
+    * `check_<...>` means checking the correct structure or shape of object, or confirming parameters before a long calculation
+    * `setup_<...>` includes checking and setting up correct dataset properties and metadata
+    * `fill_<...>` usually takes an index iterator, then calculates and fills the appropriate dataset at the indices
+    * `write_<...>` calls `setup_<...>` then `fill_<...>` over every index
+    * `view_<...>` and `img_<...>` are non-interactive matplotlib plots
+* Class Names:
+    * `AcousticDatabase<...>(AcousticDatabase)` inherits from the base class and adds general methods for `<...>` analysis. For example, CWT.
+    * `Acoustic<...>Database(AcousticDatabase)` inherits from the base class and describes one SQLite file of experiment type `<...>`. For example, `AcousticScanDatabase` for a 2D scan
+    * `Acoustic<...>Viewer(AcousticViewer)` is the interactive viewer for experiment type `<...>`
 
-### SQlite Database structure:
-1. 1st level indents for tables
-2. 2nd level indent for columns
-
-* original waveform is referenced with collection_index
-* analysis waveforms are recognized with any combination of PRIMARY KEY (collection_index,waveform,analysis_name,result_name,reference_id)
-
-```text
-DATABASE.sqlite3
-|
-├── parameters (originally here)
-|   |-- gui TEXT
-|   |-- experiment TEXT
-|   ...
-|   |-- 'omega_scaled' REAL (*method* for calculating last 3)
-|   |-- 'dt' REAL
-|   |-- 'f_s' REAL
-│
-├── acoustics (originally here)
-│   ├── voltage BLOB (*method* for getting key names)
-|   ... multiple scans from multiplexer
-│   ├── time REAL
-|   |-- frequency REAL (*method* for calculating)
-|   |-- time_collected REAL (*method* need to retireve and translate to datetime format)
-│   ├── collection_index INTEGER 
-│   ├── X REAL
-│   ├── Z REAL
-|   PRIMARY KEY collection_index
-│
-|── analysis (*method* to write table) Here, include things that are specific to the result name, such as the names of axes, or the TODO: kwargs used  
-|   ├── collection_index INTEGER  (same as acoustics table)
-|   ├── waveform TEXT (select from column name in acoustics. i.e. voltage, voltage_echo_forward, etc )
-|   ├── analysis_name TEXT (*method* for each. i.e. filter, ungain, hilbert, fft, cwt, correlation )
-|   |-- result_name TEXT (ie raw, magnitude, phase, group_velocity) (*method)
-|   ├── value BLOB (array)
-|   ├── x_axis TEXT (ie time, freq) 
-|   |── x_unit TEXT (ie ns, Hz)
-|   ├── y_axis TEXT (ie time, freq)
-|   |── y_unit TEXT (ie mV, Hz)
-|   |-- reference_id INTEGER 
-|   PRIMARY KEY (collection_index,waveform,analysis_name,result_name,reference_id)
-|
-|-- analysis_reference (*method* for constructing)
-|   |-- reference_id INTEGER (use as idx)
-|   |-- analysis_name TEXT (ie, cwt, correlation, fft)
-|   |-- reference_name TEXT (ie filename, 'cmor0.5-1.0') 
-|   |-- value BLOB (*method* to read in a water waveform, scale, interp), (*method* upload from cwt)
-|   |-- metadata TEXT (ie kwargs to calculate in function)
-|
-|-- controller (*method* translate merging and filtering methods from csv. Reference gradient_helpers.py)
-|   |-- collection_index
-|   ...
-...
-```
-
-### SQlite_Database python class and methods
-```
-DATABASE
-    |
-    V
-AcousticsDatabase (base)
-│
-├── database connection
-│   ├── connect()
-│   ├── close()
-│   ├── __enter__()
-│   ├── __exit__()
-│   ├── get_tables()
-│   |── get_columns()
-│   ├── fetch_column()
-│   ├── fetch_value()
-│
-├── parameters
-│   ├── get_parameters()
-│   ├── initialize_frequency_parameters()
-│   └── get_datetime()
-│
-├── Raw waveform handling
-│   ├── get_waveform_columns()
-│   ├── has_waveform()
-│   ├── fetch_waveform()
-│   ├── fetch_waveform_batch()
-│   ├── fetch_time()
-│   ├── fetch_waveform_value()
-│   ├── fetch_index_across_acquisitions()
-│   ├── get_acquisition_count()
-│   └── get_acquisition_index()
-│
-├── preprocessing
-│   ├── preprocess()
-│   ├── fetch_preprocessed_waveform()
-│   ├── _undo_gain()
-│   ├── _butterworth_filter()
-│   └── _absolute_max()
-│
-├── analysis results
-│   ├── create_analysis_table()
-│   ├── store_analysis_result()
-│   ├── fetch_analysis_value()
-│   └── list_analysis_results()
-│
-├── analysis references
-│   ├── create_reference_table()
-│   ├── create_reference()
-│   ├── fetch_reference()
-│   └── list_references()
-│
-├── serialization
-│   ├── serialize_array()
-│   └── deserialize_array()
-│
-└── subclass hooks # TODO: figure out when we have children
-    ...
-        |
-        V
-    child databases # TODO: translate existing thermal gradient, FT, and CWT work done in pandas
-            │
-            ├── FrequencyDomainDatabase
-            ├── ThermalGradientsDatabase
-```
-
-
-### Viewer
-* run in jupyter notebook with
-    * `%matplotlib tk` for external window
-    * `%matplotlib widget` for inline viewer
-* run as script
-    * `matplotlib.use("TkAgg")`
-
-```
-DATABASE
-    |
-    V
-AcousticsDatabase
-    |
-    V
-AcousticsViewer (base)
-│
-├── Initialization
-│   └── __init__(db, waveforms, analyses, figsize, x_limits, y_limits)
-│
-├── Limits
-│   ├── _get_x_limits()
-│   └── _get_y_limits()
-│
-├── Data
-│   ├── fetch_raw(waveform, row)
-│   ├── fetch_analyzed(waveform, analysis_name, result_name, row, reference_id)
-│   ├── fetch_time(row)
-│   └── fetch_analyzed_labels(row)
-│
-├── Figure management
-│   ├── build()
-│   └── _setup_axes()
-│
-├── Waveform visualization
-│   ├── plot_raw()
-│   ├── plot_analyzed()
-│   └── update()
-│
-├── Collection navigation
-│   ├── _create_slider()
-│   ├── _on_slider()
-│   ├── goto(row)
-│   ├── next()
-│   └── previous()
-│
-├── Interaction
-│   ├── _connect_events()
-│   ├── _on_click()
-│   ├── on_click()
-│   └── _on_key()
-│
-└── Display (User should only use these)
-    ├── refresh()
-    ├── show_raw()
-    └── show_preprocessed()
-          |
-          V
-     child viewers # TODO: translate existing thermal gradient, FT, and CWT work done in pandas
-          │
-          ├── CWTViewer
-          ├── SpatialViewer
-          ├── ThermalGradientsViewer
-```
 
 ## Sphinx documentation
-- When getting started, run `sphinx-build -M html docs/source/ docs/build/`. This shouldn't overwrite existing documentation formatting files.
-- To autogenerate documentation html, from inside docs folder run `sphinx-autobuild source build/html`
+- Navigate to the root page of the repo. The following can be run from command line:
+- Install the docs requirements ONCE: 
+    ```
+    pip install -r docs/requirements.txt
+    ```
+- Build from the repo root without overwriting existing documentation formatting files: 
+    ```
+    sphinx-build -M html docs/source/ docs/build/
+    ``` 
+    or navigate inside docs and use the `make` command 
+    ```
+    cd docs/
+    make html 
+    ``` 
+    The documentation home page is inside the folder `docs/build/html/index.html`.
+    
+- Full clean rebuild, if pages look stale:
+    ```
+    rm -rf docs/build && sphinx-build -M html docs/source docs/build
+    ```
+- To autogenerate documentation html while editing, navigate inside `docs/` folder and run autobuilder:
+    ```
+    cd docs/
+    sphinx-autobuild source build/html
+    ```
+- viewing: 
+    - open the file directly. For Linux use `xdg-open ...`, Mac `open ...`, Windows `start "" ...`
+    ```
+    xdg-open docs/build/html/index.html
+    ```
+    - or serve it in a browser. This works over SSH / VS Code Remote too. Forward port 8000, then open http://localhost:8000
+    ```
+    python -m http.server 8000 -d docs/build/html
+    ```
+
+# Misc Notes (for me):
+- The API pages (`docs/source/api/`) are regenerated from the numpy-style docstrings on every build. Search the source for `#TODO: fill documentation` for docstrings that still need checking.
+- Notebooks are shown with their saved outputs (not re-run). Add a notebook or markdown file to the docs by listing it in its folder's `index.rst`; new folders are added to `Notebooks/index.rst`. A notebook needs a markdown title cell (`# Title`) to be linked.
+
+
