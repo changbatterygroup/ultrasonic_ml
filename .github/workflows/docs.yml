@@ -4,7 +4,7 @@ name: docs
 
 on:
   push:
-    branches: [hdf5_format]     # branch(es) that publish the docs
+    branches: [main]     # branch(es) that publish the docs
   workflow_dispatch:            # manual run from the Actions tab
 
 permissions:
